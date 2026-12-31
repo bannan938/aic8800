@@ -1,4 +1,4 @@
-# aic8800 — Wi-Fi **and Bluetooth** for AIC8800D80 PCIe combo cards
+# aic8800 — Wi-Fi **and Bluetooth** for AIC8800 PCIe cards and USB dongles
 
 This is a fork of [radxa-pkg/aic8800](https://github.com/radxa-pkg/aic8800),
 the Debian packaging of AICSemi's out-of-tree AIC8800 Linux drivers.
@@ -6,7 +6,8 @@ the Debian packaging of AICSemi's out-of-tree AIC8800 Linux drivers.
 The upstream PCIe driver brings up Wi-Fi on AIC8800D80 PCIe/M.2 combo cards
 (PCI ID `a69c:8d80`), but the Bluetooth half of the card never appears. This
 fork makes both work with one DKMS package, and fixes a number of bugs found
-while reviewing the driver.
+while reviewing the driver. The same package also builds the vendor's drivers
+for AIC8800 **USB dongles**, so one installation covers both kinds of device.
 
 ## What is different from upstream
 
@@ -22,6 +23,16 @@ untouched vendor sources in `src/`, exactly like upstream does it.
 | `fix-pcie-data-path` | Bounds checks in A-MSDU, defragmentation and reorder code, a use-after-free, DMA unmap direction, TCP-ACK filter, per-packet `printk()`s removed. |
 | `fix-pcie-control-path` | cfg80211 connect/disconnect/scan state handling, firmware command queue leaks and races, validation of firmware-supplied indices. |
 | `fix-pcie-harden-private-commands` | Capability check, argument and bounds checks in the private ioctl and vendor command handlers. |
+| `fix-pcie-command-queue` | Firmware command queue: timed-out commands are unlinked, one timeout no longer disables the interface until reload, drained commands are freed. |
+| `fix-pcie-rx-tx-path-2` | Reorder buffer without sleeping calls or timer races, A-MSDUs kept in sequence, TX-confirm leaks and races, RX buffers from the DMA32 zone, optional GRO (`rx_gro=1`). |
+| `fix-pcie-teardown-firmware-loader` | Clean teardown on sysfs unbind, bounds-checked Bluetooth patch table parser, firmware images in `kvzalloc` memory, quieter start-up log. |
+| `fix-pcie-cfg80211-2` | Error paths of the wiphy set-up, a watchdog for scans the firmware never finishes, locking of scan and remain-on-channel state. |
+| `fix-pcie-private-commands-2` | Missing argument-count checks in private commands, netlink attribute validation in the keep-alive vendor command. |
+| `fix-aic_btusb-probe-resume` | Probe error paths, controller re-initialisation after a reset-resume, sleeping instead of busy-waiting, opt-in wideband speech (`enable_wbs=1`). |
+
+Three of upstream's USB patches had LF hunks for CRLF source files and were
+rejected by GNU patch 2.8; their hunks now carry the line endings of the files
+they change.
 
 The [issue tracker](../../issues?q=is%3Aissue) lists every bug and
 improvement that was found: closed issues are fixed in this fork, open
@@ -38,7 +49,7 @@ for that is in the vendor driver but compiled out. With it enabled the
 device re-enumerates as `a69c:8d85`, a normal HCI-over-USB controller, and
 `aic_btusb` (which only needed the new ID) drives it.
 
-## Install (PCIe combo card)
+## Install (PCIe combo card or USB dongle)
 
 Requirements: kernel headers for the running kernel, `dkms`, `make`, a C
 compiler and `patch`. On Debian/Ubuntu:
@@ -52,22 +63,41 @@ sudo ./install.sh
 
 `install.sh`
 
-1. applies the patch series to a copy of the two drivers and builds them
-   with DKMS (nothing on the system is changed if the build fails),
-2. installs the firmware from `src/PCIE/driver_fw/fw` if it is not there yet,
-3. removes Radxa's Wi-Fi-only `aic8800-pcie-dkms` package if it is installed,
-4. installs the modules `aic8800D80_fdrv_pcie` and `aic_btusb`, loads them at
-   boot, gives `aic_btusb` priority over the generic `btusb`, and disables
-   USB autosuspend for the Bluetooth function,
+1. applies the patch series to a copy of the drivers and builds them with
+   DKMS (nothing on the system is changed if the build fails),
+2. installs the firmware from `src/PCIE/driver_fw/fw` and `src/USB/driver_fw/fw`
+   (files that are already there are kept),
+3. removes Radxa's `aic8800-pcie-dkms` and `aic8800-usb-dkms` packages if they
+   are installed (this package provides the same modules),
+4. installs the modules `aic8800D80_fdrv_pcie` and `aic_btusb` (PCIe card) and
+   `aic_load_fw_usb` and `aic8800_fdrv_usb` (USB dongles), loads the PCIe ones
+   at boot, gives `aic_btusb` priority over the generic `btusb`, disables USB
+   autosuspend for the card's Bluetooth function, and adds a udev rule that
+   ejects the "driver disk" USB dongles start up as,
 5. reloads the driver and, if Wi-Fi was connected before and does not come
    back within 90 seconds, puts the previous driver back.
 
 Afterwards `lsusb -d a69c:` should show `a69c:8d85` and `bluetoothctl show`
 should list a controller. DKMS rebuilds the modules on kernel updates.
 
+### USB dongles
+
+The USB modules load by themselves when a supported dongle is plugged in
+(AIC8800, 8800DC/DW, 8800D80, 8800D80X2 and their variants; see the ID tables
+in `src/USB/driver_fw/drivers/aic8800`). Two things to know:
+
+- **This part is build-tested only** (kernels 7.2 and 7.3). No dongle was
+  available, so nothing here has been run against hardware. It is the vendor
+  driver with upstream's patches, as shipped in Radxa's `aic8800-usb-dkms`.
+- The bug fixes listed above are for the PCIe Wi-Fi driver and for
+  `aic_btusb`. The USB Wi-Fi driver is a separate copy of the vendor code and
+  does not have the PCIe fixes.
+
 Other scripts in `combo/`:
 
 - `reload.sh` — reload both modules and print status and kernel log.
+- `diag.sh` — print versions, devices, module parameters and the kernel log
+  since the driver was loaded; attach its output to bug reports.
 - `uninstall.sh` — remove the package (and reinstall a Radxa
   `aic8800-pcie-dkms_*.deb` if one is given).
 - `prepare.sh` — only produce the patched sources (`combo/build/`), e.g. for
@@ -98,15 +128,19 @@ Secure Boot off.
 | Wi-Fi station mode (5 GHz, 80 MHz, HE) | works |
 | Scan, connect, disconnect, aborted connection attempts | works |
 | Bluetooth controller, power off/on, device discovery | works |
+| Cold boot: both modules load, Wi-Fi connects, controller present | works |
 | Modules signed by DKMS | works |
 | Boot with Secure Boot enabled and the key enrolled | not tested |
-| Suspend/resume | not tested |
+| Suspend/resume | **does not work reliably**: the test machine did not come back from an idle suspend (see the issue tracker) |
 | Bluetooth audio (A2DP/HFP), pairing | not tested |
 | AP, P2P and monitor mode | not tested |
-| Kernel 7.3 and newer | not tested (upstream's build fixes are included) |
+| Kernel 7.3 | builds (7.3.11 headers); not run |
+| USB dongles | builds (7.2, 7.3); not run |
 
-The SDIO and USB variants of the driver are not changed by this fork, apart
-from the `aic_btusb` fixes, which the USB package shares.
+Throughput on the test machine is about 290 Mbit/s of TCP download on an
+80 MHz HE link (1 spatial stream, PHY rate 450-480 Mbit/s).
+
+The SDIO variant of the driver is not changed by this fork.
 
 ## Building the Debian packages (upstream workflow)
 
