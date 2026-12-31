@@ -1,6 +1,6 @@
 #!/bin/bash
-# Installs aic8800-pcie-combo (Wi-Fi + Bluetooth for AIC8800D80 PCIe cards)
-# through DKMS. If Wi-Fi was connected before and does not come back with
+# Installs aic8800-pcie-combo through DKMS: Wi-Fi + Bluetooth for AIC8800D80
+# PCIe cards, and the Wi-Fi + Bluetooth drivers for AIC8800 USB dongles. If Wi-Fi was connected before and does not come back with
 # the new driver, the previous driver is put back.
 #
 # Usage: sudo ./install.sh [--no-reload]
@@ -17,7 +17,8 @@ KVER="$(uname -r)"
 OLD_PKG=aic8800-pcie-dkms
 BACKUP=/var/backups/$PKG
 LOG=/var/log/$PKG-install.log
-FWDIR=/lib/firmware/aic8800_fw/PCIE
+FWROOT=/lib/firmware/aic8800_fw
+OLD_USB_PKG=aic8800-usb-dkms
 RELOAD=1
 [ "${1:-}" = "--no-reload" ] && RELOAD=0
 
@@ -90,7 +91,7 @@ if [ -d "/var/lib/dkms/$PKG/$VER" ]; then
 fi
 rm -rf "$SRC"
 mkdir -p "$SRC"
-cp -r "$STAGE/PCIE" "$STAGE/aic_btusb" "$STAGE/dkms.conf" "$SRC/"
+cp -r "$STAGE/PCIE" "$STAGE/USB" "$STAGE/aic_btusb" "$STAGE/dkms.conf" "$SRC/"
 dkms add "$PKG/$VER" || { echo "dkms add failed"; exit 1; }
 if ! dkms build "$PKG/$VER" -k "$KVER"; then
 	echo "Build failed - see /var/lib/dkms/$PKG/$VER/build/make.log"
@@ -100,12 +101,11 @@ if ! dkms build "$PKG/$VER" -k "$KVER"; then
 	exit 1
 fi
 
-# 2. Firmware (shipped in this repository; kept if already installed).
-if [ ! -f "$FWDIR/aic8800D80/fmacfwbt_8800D80_pcie.bin" ]; then
-	echo "Installing firmware to $FWDIR"
-	mkdir -p "$FWDIR"
-	cp -rn "$ROOT/src/PCIE/driver_fw/fw/." "$FWDIR/"
-fi
+# 2. Firmware (shipped in this repository; files that are already installed
+#    are kept).
+mkdir -p "$FWROOT/PCIE" "$FWROOT/USB"
+cp -rn "$ROOT/src/PCIE/driver_fw/fw/." "$FWROOT/PCIE/"
+cp -rn "$ROOT/src/USB/driver_fw/fw/." "$FWROOT/USB/"
 
 # 3. Move older pieces out of the way.
 mkdir -p "$BACKUP"
@@ -115,6 +115,11 @@ if command -v dpkg >/dev/null && dpkg -s "$OLD_PKG" >/dev/null 2>&1; then
 	HAD_OLD_PKG=1
 	[ -n "$OLD_DEB" ] || echo "Note: no $OLD_PKG .deb found, automatic rollback to it is not possible."
 	dpkg -r "$OLD_PKG" || rollback "could not remove $OLD_PKG"
+fi
+# Radxa's USB package installs the same module files.
+if command -v dpkg >/dev/null && dpkg -s "$OLD_USB_PKG" >/dev/null 2>&1; then
+	echo "Removing $OLD_USB_PKG (its modules are part of this package)"
+	dpkg -r "$OLD_USB_PKG" || rollback "could not remove $OLD_USB_PKG"
 fi
 
 # Older versions of this package: unregister them now (their sources stay
@@ -135,7 +140,12 @@ EOC
 cat > /etc/udev/rules.d/70-$PKG.rules <<'EOC'
 # AIC8800D80 PCIe combo card: keep the Bluetooth USB function awake.
 ACTION=="add|bind", SUBSYSTEM=="usb", ATTR{idVendor}=="a69c", ATTR{idProduct}=="8d85", TEST=="power/control", ATTR{power/control}="on"
+
+# AIC8800 USB dongles first show up as a small USB disk holding the Windows
+# driver. Ejecting that disk makes them come back as the network device.
+ACTION=="add", KERNEL=="sd*", ATTRS{idVendor}=="a69c", ATTRS{idProduct}=="572[0-9a-f]", RUN+="/usr/bin/eject /dev/%k"
 EOC
+[ -x /usr/bin/eject ] || echo "Note: /usr/bin/eject is missing; USB dongles that start in disk mode will not switch (install 'eject')."
 udevadm control --reload 2>/dev/null
 mkdir -p /etc/modules-load.d
 printf 'aic8800D80_fdrv_pcie\naic_btusb\n' > /etc/modules-load.d/$PKG.conf

@@ -9,7 +9,7 @@ KEY=/var/lib/dkms/mok.pub
 command -v mokutil >/dev/null || { echo "mokutil is not installed."; exit 1; }
 [ -f "$KEY" ] || { echo "$KEY not found (DKMS creates it on the first module build)."; exit 1; }
 
-for m in aic8800D80_fdrv_pcie aic_btusb; do
+for m in aic8800D80_fdrv_pcie aic_btusb aic_load_fw_usb aic8800_fdrv_usb; do
 	printf '%-24s signed by: %s\n' "$m" "$(modinfo -F signer "$m" 2>/dev/null || echo '??')"
 done
 
