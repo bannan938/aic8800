@@ -1,0 +1,532 @@
+Description: pcie: fix cfg80211 state handling and the firmware command queue
+ - Initialise the tasklets before the IRQ handler can see rwnx_hw, return
+   real error codes from the init path and shut the IRQ down before the
+   wiphy is freed on failure.
+ - disconnect(): abort an in-progress connection in the firmware instead
+   of sleeping 500 ms and reporting a bogus connect result; this fixes
+   scans failing with -EBUSY after an aborted connection attempt.
+ - connect(): restore the DISCONNECTED state on every error return.
+ - scan(): clear scan_request/scanning when the request cannot be sent.
+ - get_station(): zero the confirm buffer, propagate send errors and
+   bound the legacy rate index.
+ - Defragmentation teardown: safe list walk, bounded wait.
+ - Clear p2p_dev_vif when that interface is removed, NULL check in the
+   P2P alive timer.
+ - Command queue: free the message on early error returns, never sleep
+   for a confirm from atomic context, use list_del_init() so a timed-out
+   command can be removed twice safely.
+ - Message TX: report -ENODEV when the bus is down and a confirm was
+   requested, NULL check on command allocation, free messages that are
+   sent without a confirm, fix double free/leak of the scan IE buffer,
+   stop logging key material.
+ - Message RX: bounds check the message ID/index before dispatching and
+   validate vif/station/channel indices and lengths supplied by the
+   firmware in connect, disconnect, external-auth and scan-result
+   indications.
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -1236,10 +1236,8 @@
+ 		ret = rwnx_send_scanu_cancel_req (rwnx_hw, NULL);
+ 		mdelay (35);//make sure firmware take affect
+ 
+-		if (ret) {
++		if (ret)
+ 			printk ("scanu_cancel fail\n");
+-			return ret;
+-		}
+ 	}
+ 
+ 	if (rwnx_hw->roc_elem && (rwnx_hw->roc_elem->wdev == &rwnx_vif->wdev))
+@@ -1437,7 +1435,7 @@
+ 		break;
+ 	case (SIOCDEVPRIVATE+1):
+ 		AICWFDBG(LOGINFO, "IOCTL PRIVATE\n");
+-		android_priv_cmd(net, req, cmd);
++		ret = android_priv_cmd(net, req, cmd);
+ 		break;
+ 	case (SIOCDEVPRIVATE+2):
+ 		AICWFDBG(LOGINFO, "IOCTL PRIVATE+2\n");
+@@ -1779,6 +1777,8 @@
+ 	#endif
+ 	rwnx_vif = rwnx_hw->p2p_dev_vif;
+ 	#endif
++	if (!rwnx_vif)
++		return;
+ 
+ 	list_for_each_entry_safe(rwnx_vif1, tmp, &rwnx_hw->vifs, list) {
+ 		if ((rwnx_hw->avail_idx_map & BIT(rwnx_vif1->drv_vif_index)) == 0) {
+@@ -2194,6 +2194,8 @@
+ 		spin_unlock_bh(&rwnx_hw->cb_lock);
+ 		rwnx_hw->avail_idx_map |= BIT(rwnx_vif->drv_vif_index);
+ 		rwnx_vif->ndev = NULL;
++		if (rwnx_hw->p2p_dev_vif == rwnx_vif)
++			rwnx_hw->p2p_dev_vif = NULL;
+ 		kfree(rwnx_vif);
+ 		return 0;
+ 	}
+@@ -2442,8 +2444,14 @@
+ 	rwnx_pm_stay_awake_pc(rwnx_hw);
+ #endif
+ 	error = rwnx_send_scanu_req(rwnx_hw, rwnx_vif, request);
+-	if (error)
++	if (error) {
++		spin_lock_bh(&rwnx_hw->cb_lock);
++		if (rwnx_hw->scan_request == request)
++			rwnx_hw->scan_request = NULL;
++		spin_unlock_bh(&rwnx_hw->cb_lock);
++		scanning = 0;
+ 		return error;
++	}
+ 
+ 	return 0;
+ }
+@@ -2781,6 +2789,7 @@
+ 	else if ((sme->auth_type == NL80211_AUTHTYPE_SAE) &&
+ 			 !(sme->flags & CONNECT_REQ_EXTERNAL_AUTH_SUPPORT)) {
+ 		netdev_err(dev, "Doesn't support SAE without external authentication\n");
++		atomic_set(&rwnx_vif->drv_conn_state, (int)RWNX_DRV_STATUS_DISCONNECTED);
+ 		return -EINVAL;
+ 	}
+ #endif
+@@ -2796,8 +2805,10 @@
+ 
+ 	/* Forward the information to the LMAC */
+ 	error = rwnx_send_sm_connect_req(rwnx_hw, rwnx_vif, sme, &sm_connect_cfm);
+-	if (error)
++	if (error) {
++		atomic_set(&rwnx_vif->drv_conn_state, (int)RWNX_DRV_STATUS_DISCONNECTED);
+ 		return error;
++	}
+ 
+ 	// Check the status
+ 	switch (sm_connect_cfm.status) {
+@@ -2815,6 +2826,10 @@
+ 		break;
+ 	}
+ 
++	/* cfg80211 does not call ->disconnect() after a failed ->connect() */
++	if (error)
++		atomic_set(&rwnx_vif->drv_conn_state, (int)RWNX_DRV_STATUS_DISCONNECTED);
++
+ 	return error;
+ }
+ 
+@@ -2842,23 +2857,21 @@
+ 		atomic_set(&rwnx_vif->drv_conn_state, RWNX_DRV_STATUS_DISCONNECTING);
+ 	}
+ #endif
+-	if(atomic_read(&rwnx_vif->drv_conn_state) == RWNX_DRV_STATUS_CONNECTING){
+-		AICWFDBG(LOGINFO, "%s call cfg80211_connect_result reason:%d \r\n",
+-			__func__, reason_code);
+-		msleep(500);
+-	}
+-
+-	if(atomic_read(&rwnx_vif->drv_conn_state) == RWNX_DRV_STATUS_CONNECTED){
++	switch (atomic_read(&rwnx_vif->drv_conn_state)) {
++	case RWNX_DRV_STATUS_CONNECTED:
+ 		atomic_set(&rwnx_vif->drv_conn_state, RWNX_DRV_STATUS_DISCONNECTING);
+ 		key_flag = true;
+-		return(rwnx_send_sm_disconnect_req(rwnx_hw, rwnx_vif, reason_code));
+-	}else{
+-		cfg80211_connect_result(dev,  NULL, NULL, 0, NULL, 0,
+-			reason_code?reason_code:WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_ATOMIC);
++		return rwnx_send_sm_disconnect_req(rwnx_hw, rwnx_vif, reason_code);
++	case RWNX_DRV_STATUS_CONNECTING:
++		/* Abort the attempt in the firmware too. Without this it keeps
++		 * going and later reports a connection cfg80211 no longer
++		 * expects. cfg80211 clears its own state on its side. */
++		rwnx_send_sm_disconnect_req(rwnx_hw, rwnx_vif, reason_code);
+ 		atomic_set(&rwnx_vif->drv_conn_state, RWNX_DRV_STATUS_DISCONNECTED);
+ 		return 0;
++	default:
++		return 0;
+ 	}
+-
+ }
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0) || defined(CONFIG_WPA3_FOR_OLD_KERNEL)
+@@ -4916,9 +4929,11 @@
+ 	struct rwnx_sta_stats *stats = &sta->stats;
+ 	struct rx_vector_1 *rx_vect1 = &stats->last_rx.rx_vect1;
+ 	union rwnx_rate_ctrl_info *rate_info;
+-	struct mm_get_sta_info_cfm cfm;
++	struct mm_get_sta_info_cfm cfm = {0};
+ 
+-	rwnx_send_get_sta_info_req(vif->rwnx_hw, sta->sta_idx, &cfm);
++	/* on failure cfm would be stack garbage */
++	if (rwnx_send_get_sta_info_req(vif->rwnx_hw, sta->sta_idx, &cfm))
++		return -EIO;
+ 	sinfo->tx_failed = cfm.txfailed;
+ 	rate_info = (union rwnx_rate_ctrl_info *)&cfm.rate_info;
+ 
+@@ -4934,6 +4949,8 @@
+ 	case FORMATMOD_NON_HT:
+ 	case FORMATMOD_NON_HT_DUP_OFDM:
+ 		sinfo->txrate.flags = 0;
++		if (rate_info->mcsIndexTx >= 12 /* entries in tx_legrates_lut_rate[] */)
++			return -EINVAL;
+ 		sinfo->txrate.legacy = tx_legrates_lut_rate[rate_info->mcsIndexTx];
+ 		break;
+ 	case FORMATMOD_HT_MF:
+@@ -5953,6 +5970,10 @@
+ #endif
+ #ifdef AICWF_PCIE_SUPPORT
+ 	rwnx_hw->pcidev = rwnx_plat->pcidev;
++	/* the irq handler schedules these as soon as it can see rwnx_hw */
++	tasklet_init(&rwnx_hw->task, rwnx_task, (unsigned long)rwnx_hw);
++	tasklet_init(&rwnx_hw->task_txrestart, rwnx_txrestart_task, (unsigned long)rwnx_hw);
++	WRITE_ONCE(rwnx_plat->pcidev->irq_shutdown, 0);
+ 	rwnx_plat->pcidev->rwnx_hw = rwnx_hw;
+ 	rwnx_hw->cmd_mgr = &rwnx_plat->pcidev->cmd_mgr;
+ 	rwnx_hw->pci_suspending = 0;
+@@ -5961,7 +5982,7 @@
+ 
+     if(rwnx_pcie_shared_init(rwnx_hw)) {
+         ret = -ENOMEM;
+-        goto err_out;
++        goto err_cache;
+     }
+ 
+ 	if ((ret = rwnx_platform_on(rwnx_hw, NULL)))
+@@ -5973,6 +5994,7 @@
+ 
+ 	if(rwnx_init_aic(rwnx_hw)) {
+ 		printk("init aic fail\n");
++		ret = -ENOMEM;
+ 		goto err_cache;
+    	}
+ 	/* set device pointer for wiphy */
+@@ -6045,13 +6067,11 @@
+ #ifdef CONFIG_WS
+ 	spin_lock_init(&rwnx_hw->pcidev->ws_lock);
+ #endif
+-    tasklet_init(&rwnx_hw->task, rwnx_task, (unsigned long)rwnx_hw);
+-    tasklet_init(&rwnx_hw->task_txrestart, rwnx_txrestart_task, (unsigned long)rwnx_hw);
+-
+ 	INIT_WORK(&rwnx_hw->apmStalossWork, apm_staloss_work_process);
+ 	rwnx_hw->apmStaloss_wq = create_singlethread_workqueue("apmStaloss_wq");
+ 	if (!rwnx_hw->apmStaloss_wq) {
+ 		txrx_err("insufficient memory to create apmStaloss workqueue.\n");
++		ret = -ENOMEM;
+ 		goto err_cache;
+ 	}
+ 
+@@ -6385,6 +6405,14 @@
+ 	kmem_cache_destroy(rwnx_hw->sw_txhdr_cache);
+ #endif
+ err_cache:
++#ifdef AICWF_PCIE_SUPPORT
++	/* rwnx_hw lives inside the wiphy: hide it from the irq handler first */
++	WRITE_ONCE(rwnx_plat->pcidev->irq_shutdown, 1);
++	synchronize_irq(rwnx_plat->pcidev->pci_dev->irq);
++	tasklet_kill(&rwnx_hw->task);
++	tasklet_kill(&rwnx_hw->task_txrestart);
++	rwnx_plat->pcidev->rwnx_hw = NULL;
++#endif
+ 	wiphy_free(wiphy);
+ err_out:
+ 	return ret;
+@@ -6420,21 +6448,28 @@
+ #endif
+ 
+ 	rwnx_hw->fwlog_en = 0;
+-	spin_lock_bh(&rwnx_hw->defrag_lock);
+-	if (!list_empty(&rwnx_hw->defrag_list)) {
+-		list_for_each_entry(defrag_ctrl, &rwnx_hw->defrag_list, list) {
+-			list_del_init(&defrag_ctrl->list);
+-			if (timer_pending(&defrag_ctrl->defrag_timer))
++	{
++		struct defrag_ctrl_info *defrag_tmp;
++		int wait = 200;
++
++		spin_lock_bh(&rwnx_hw->defrag_lock);
++		list_for_each_entry_safe(defrag_ctrl, defrag_tmp, &rwnx_hw->defrag_list, list) {
++			/* A timer that already fired is blocked on defrag_lock and
++			 * frees its own entry once we drop it. */
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+-				timer_delete_sync(&defrag_ctrl->defrag_timer);
++			if (!timer_delete(&defrag_ctrl->defrag_timer))
+ #else
+-				del_timer_sync(&defrag_ctrl->defrag_timer);
++			if (!del_timer(&defrag_ctrl->defrag_timer))
+ #endif
++				continue;
++			list_del_init(&defrag_ctrl->list);
+ 			dev_kfree_skb(defrag_ctrl->skb);
+ 			kfree(defrag_ctrl);
+ 		}
++		spin_unlock_bh(&rwnx_hw->defrag_lock);
++		while (!list_empty(&rwnx_hw->defrag_list) && wait--)
++			msleep(1);
+ 	}
+-	spin_unlock_bh(&rwnx_hw->defrag_lock);
+ 
+ #ifdef CONFIG_DYNAMIC_PWR
+ 	if(timer_pending(&rwnx_hw->pwrloss_timer)){
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_cmds.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_cmds.c
+@@ -144,6 +144,7 @@
+                 printk(KERN_CRIT"cmd queue crashed\n");
+                 cmd->result = -EPIPE;
+                 spin_unlock_bh(&cmd_mgr->lock);
++                kfree(cmd->a2e_msg);
+                 return -EPIPE;
+             }
+ 			empty = list_empty(&cmd_mgr->cmds);
+@@ -164,6 +165,7 @@
+             printk(KERN_CRIT"cmd queue crashed\n");
+             cmd->result = -EPIPE;
+             spin_unlock_bh(&cmd_mgr->lock);
++            kfree(cmd->a2e_msg);
+             return -EPIPE;
+         }
+ 	}
+@@ -177,6 +179,7 @@
+ 				   cmd_mgr->max_queue_sz);
+ 			cmd->result = -ENOMEM;
+ 			spin_unlock_bh(&cmd_mgr->lock);
++			kfree(cmd->a2e_msg);
+ 			return -ENOMEM;
+ 		}
+ 		last = list_entry(cmd_mgr->cmds.prev, struct rwnx_cmd, list);
+@@ -216,6 +219,9 @@
+ 	#ifdef AICWF_ARP_OFFLOAD
+ 		|| cmd->a2e_msg->id == MM_SET_ARPOFFLOAD_REQ
+ 	#endif
++		/* callers in timer/tasklet context cannot wait for the confirm
++		 * here (it is delivered by the tasklet): let the worker send */
++		|| (!cmd->e2a_msg && !in_task())
+ 	) {
+ 		defer_push = true;
+ 		cmd->flags |= RWNX_CMD_FLAG_WAIT_PUSH;
+@@ -295,8 +301,11 @@
+ 			spin_unlock_bh(&cmd_mgr->lock);
+ 		} else {
+ 			spin_lock_bh(&cmd_mgr->lock);
+-			list_del(&cmd->list);
+-			cmd_mgr->queue_sz--;
++			/* already unlinked if the queue was drained under us */
++			if (!list_empty(&cmd->list)) {
++				list_del_init(&cmd->list);
++				cmd_mgr->queue_sz--;
++			}
+ 			spin_unlock_bh(&cmd_mgr->lock);
+ 			rwnx_cmd_free(cmd);//kfree(cmd);
+ 			if (!list_empty(&cmd_mgr->cmds))
+@@ -449,8 +458,10 @@
+ #endif
+ 			} else {
+ 				spin_lock_bh(&cmd_mgr->lock);
+-				list_del(&next->list);
+-				cmd_mgr->queue_sz--;
++				if (!list_empty(&next->list)) {
++					list_del_init(&next->list);
++					cmd_mgr->queue_sz--;
++				}
+ 				spin_unlock_bh(&cmd_mgr->lock);
+ 				rwnx_cmd_free(next);//kfree(next);
+ #ifdef CONFIG_WS
+@@ -565,7 +576,8 @@
+ 
+ 	spin_lock_bh(&cmd_mgr->lock);
+ 	list_for_each_entry_safe(cur, nxt, &cmd_mgr->cmds, list) {
+-		list_del(&cur->list);
++		/* the waiter unlinks too: leave the entry self-linked */
++		list_del_init(&cur->list);
+ 		cmd_mgr->queue_sz--;
+ 		if (!(cur->flags & RWNX_CMD_FLAG_NONBLOCK))
+ 			complete(&cur->complete);
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_tx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_tx.c
+@@ -347,7 +347,8 @@
+ 	if((rwnx_hw->pcidev->bus_if->state == BUS_DOWN_ST) || (rwnx_hw->pci_suspending && reqid != MM_SET_RESUME_RESTORE_CFM)) {
+ 		rwnx_msg_free(rwnx_hw, msg_params);
+ 		pcie_err("bus is down\n");
+-		return 0;
++		/* a caller that expects a confirm must not go on to use it */
++		return cfm ? -ENODEV : 0;
+ 	}
+ #endif
+ 
+@@ -379,6 +380,10 @@
+ 	//nonblock = is_non_blocking_msg(msg->id);
+ 	nonblock = 0;
+ 	cmd = rwnx_cmd_malloc();//kzalloc(sizeof(struct rwnx_cmd), nonblock ? GFP_ATOMIC : GFP_KERNEL);
++	if (!cmd) {
++		kfree(msg);
++		return -ENOMEM;
++	}
+ 	cmd->result  = -EINTR;
+ 	cmd->id      = msg->id;
+ 	cmd->reqid   = reqid;
+@@ -426,6 +431,8 @@
+ #ifdef AICWF_PCIE_SUPPORT
+ 		aicwf_set_cmd_tx((void *)(rwnx_hw->pcidev), cmd->a2e_msg, sizeof(struct lmac_msg) + cmd->a2e_msg->param_len);
+ #endif
++		/* the bus layer copies the message */
++		kfree(msg);
+ 	}
+ 
+ 	if (!reqcfm || ret)
+@@ -724,9 +731,6 @@
+ 	RWNX_DBG("%s: sta_idx:%d key_idx:%d inst_nbr:%d cipher:%d key_len:%d\n", __func__,
+ 			 key_add_req->sta_idx, key_add_req->key_idx, key_add_req->inst_nbr,
+ 			 key_add_req->cipher_suite, key_add_req->key.length);
+-#if defined(CONFIG_RWNX_DBG) || defined(CONFIG_DYNAMIC_DEBUG)
+-	print_hex_dump_bytes("key: ", DUMP_PREFIX_OFFSET, key_add_req->key.array, key_add_req->key.length);
+-#endif
+ 
+ 	/* Send the MM_KEY_ADD_REQ message to LMAC FW */
+ 	return rwnx_send_msg(rwnx_hw, key_add_req, 1, MM_KEY_ADD_CFM, cfm);
+@@ -3017,8 +3021,10 @@
+ 		#else
+ 		ie_req = rwnx_msg_zalloc(SCANU_VENDOR_IE_REQ, TASK_SCANU, DRV_TASK_ID,
+ 							  sizeof(struct scanu_vendor_ie_req));
+-		if (!ie_req)
++		if (!ie_req) {
++			rwnx_msg_free(rwnx_hw, req);
+ 			return -ENOMEM;
++		}
+ 
+ 		ie_req->add_ie_len = param->ie_len;
+ 		ie_req->vif_idx = rwnx_vif->vif_index;
+@@ -3030,6 +3036,7 @@
+ 		req->add_ies = 0;
+ 
+ 		err = rwnx_send_msg(rwnx_hw, ie_req, 1, SCANU_VENDOR_IE_CFM, NULL);
++		ie_req = NULL;	/* consumed by rwnx_send_msg() */
+ 		if (err)
+ 			goto error;
+ 		#endif
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_rx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_rx.c
+@@ -644,6 +644,11 @@
+ 	u16 capability, beacon_interval;
+ 	u16 len = ind->length;
+ 
++	/* length comes from a frame received over the air */
++	if (len < offsetof(struct ieee80211_mgmt, u.probe_resp.variable) ||
++	    len > sizeof(msg->param) - offsetof(struct scanu_result_ind, payload))
++		return 0;
++
+ 	chan = ieee80211_get_channel(rwnx_hw->wiphy, ind->center_freq);
+ 
+ 	if (chan != NULL) {
+@@ -727,8 +732,8 @@
+ 										 struct ipc_e2a_msg *msg)
+ {
+ 	struct sm_connect_ind *ind = (struct sm_connect_ind *)msg->param;
+-	struct rwnx_vif *rwnx_vif = rwnx_hw->vif_table[ind->vif_idx];
+-	struct net_device *dev = rwnx_vif->ndev;
++	struct rwnx_vif *rwnx_vif;
++	struct net_device *dev;
+ 	const u8 *req_ie, *rsp_ie;
+ 	const u8 *extcap_ie;
+ 	const struct ieee_types_extcap *extcap;
+@@ -736,6 +741,18 @@
+ 
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
++	/* indexes come from the firmware; the vif may be gone already */
++	if (ind->vif_idx >= NX_VIRT_DEV_MAX + NX_REMOTE_STA_MAX)
++		return 0;
++	rwnx_vif = rwnx_hw->vif_table[ind->vif_idx];
++	if (!rwnx_vif)
++		return 0;
++	if (ind->status_code == 0 &&
++	    (ind->ap_idx >= NX_VIRT_DEV_MAX + NX_REMOTE_STA_MAX ||
++	     !ieee80211_get_channel(rwnx_hw->wiphy, ind->center_freq)))
++		return 0;
++	dev = rwnx_vif->ndev;
++
+ 	/* Retrieve IE addresses and lengths */
+ 	req_ie = (const u8 *)ind->assoc_ie_buf;
+ 	rsp_ie = req_ie + ind->assoc_req_ie_len;
+@@ -938,6 +955,18 @@
+ 		return 0;
+ 	dev = rwnx_vif->ndev;
+ 
++	/* No AP is attached when a connection attempt was aborted, or when
++	 * suspend already tore the link down: only reset the state. */
++	if (!rwnx_vif->sta.ap) {
++		if (rwnx_vif->up) {
++			netif_tx_stop_all_queues(dev);
++			netif_carrier_off(dev);
++		}
++		rwnx_external_auth_disable(rwnx_vif);
++		atomic_set(&rwnx_vif->drv_conn_state, (int)RWNX_DRV_STATUS_DISCONNECTED);
++		return 0;
++	}
++
+ #ifdef CONFIG_DEBUG_FS
+ 	rwnx_dbgfs_unregister_rc_stat(rwnx_hw, rwnx_vif->sta.ap);
+ #endif
+@@ -1018,13 +1047,18 @@
+ {
+ 	struct sm_external_auth_required_ind *ind =
+ 		(struct sm_external_auth_required_ind *)msg->param;
+-	struct rwnx_vif *rwnx_vif = rwnx_hw->vif_table[ind->vif_idx];
++	struct rwnx_vif *rwnx_vif = ind->vif_idx < NX_VIRT_DEV_MAX ?
++		rwnx_hw->vif_table[ind->vif_idx] : NULL;
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0) || defined(CONFIG_WPA3_FOR_OLD_KERNEL)
+-	struct net_device *dev = rwnx_vif->ndev;
++	struct net_device *dev;
+ 	struct cfg80211_external_auth_params params;
+ 
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
++	if (!rwnx_vif)
++		return 0;
++	dev = rwnx_vif->ndev;
++
+ 	memset((void*)&params, 0, sizeof(struct cfg80211_external_auth_params));
+ 
+ 	params.action = NL80211_EXTERNAL_AUTH_START;
+@@ -1034,7 +1068,7 @@
+ 		   min_t(size_t, ind->ssid.length, sizeof(params.ssid.ssid)));
+ 	params.key_mgmt_suite = ind->akm;
+ 
+-	if ((ind->vif_idx > NX_VIRT_DEV_MAX) || !rwnx_vif->up ||
++	if (!rwnx_vif->up ||
+ 		(RWNX_VIF_TYPE(rwnx_vif) != NL80211_IFTYPE_STATION) ||
+ 		cfg80211_external_auth_request(dev, &params, GFP_ATOMIC)) {
+ 		wiphy_err(rwnx_hw->wiphy, "Failed to start external auth on vif %d",
+@@ -1400,15 +1434,33 @@
+ #endif /* CONFIG_RWNX_FULLMAC */
+ };
+ 
++static const u16 msg_hdlrs_sz[ARRAY_SIZE(msg_hdlrs)] = {
++	[TASK_MM]    = ARRAY_SIZE(mm_hdlrs),
++	[TASK_DBG]   = ARRAY_SIZE(dbg_hdlrs),
++#ifdef CONFIG_RWNX_FULLMAC
++	[TASK_TDLS]  = ARRAY_SIZE(tdls_hdlrs),
++	[TASK_SCANU] = ARRAY_SIZE(scan_hdlrs),
++	[TASK_ME]    = ARRAY_SIZE(me_hdlrs),
++	[TASK_SM]    = ARRAY_SIZE(sm_hdlrs),
++	[TASK_APM]   = ARRAY_SIZE(apm_hdlrs),
++	[TASK_MESH]  = ARRAY_SIZE(mesh_hdlrs),
++#endif /* CONFIG_RWNX_FULLMAC */
++};
++
+ /**
+  *
+  */
+ void rwnx_rx_handle_msg(struct rwnx_hw *rwnx_hw, struct ipc_e2a_msg *msg)
+ {
+-	//printk("%s msg->id:0x%x \r\n", __func__, msg->id);
++	unsigned int task = MSG_T(msg->id), idx = MSG_I(msg->id);
++	msg_cb_fct cb = NULL;
++
++	/* the id comes from the firmware: never index past the tables */
++	if (task < ARRAY_SIZE(msg_hdlrs) && msg_hdlrs[task] &&
++	    idx < msg_hdlrs_sz[task])
++		cb = msg_hdlrs[task][idx];
+ 
+-	rwnx_hw->cmd_mgr->msgind(rwnx_hw->cmd_mgr, msg,
+-							msg_hdlrs[MSG_T(msg->id)][MSG_I(msg->id)]);
++	rwnx_hw->cmd_mgr->msgind(rwnx_hw->cmd_mgr, msg, cb);
+ }
+ 
+ void rwnx_rx_handle_print(struct rwnx_hw *rwnx_hw, u8 *msg, u32 len)

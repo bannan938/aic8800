@@ -37,3 +37,4 @@ feat-aic_btusb-add-pcie-combo-id.patch
 fix-aic_btusb-stability.patch
 fix-pcie-probe-remove-firmware.patch
 fix-pcie-data-path.patch
+fix-pcie-control-path.patch
