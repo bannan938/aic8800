@@ -1,0 +1,1029 @@
+Description: pcie: RX reorder rework, TX confirm fixes, DMA32 RX buffers, optional GRO
+ - Reorder buffer: flush and teardown ran timer_delete_sync() and
+   cancel_work_sync() from the RX tasklet and under a spinlock, and only
+   stopped a timer that was still pending, so a handler that was running
+   could queue work on freed memory. The timeout now delivers from the
+   timer itself, there is no work item, and all users hold stas_reord_lock
+   while they use a reorder state. Entries are returned to the pool on
+   every error path; reord_flush_tid() no longer frees a frame its caller
+   goes on to use.
+ - A-MSDUs received inside a block-ack session go through the reorder
+   buffer as one unit instead of overtaking the frames waiting in it.
+ - Station and VLAN indices from the RX descriptor are range checked.
+ - Monitor mode: build the radiotap header through a pointer into the
+   buffer (FORTIFY flagged the write past it_present); handle a failed
+   skb_copy_expand().
+ - TX confirm: take tx_lock around the confirm handler; decide whether the
+   DMA completion is still to come by comparing the slot with this frame
+   (a reused slot leaked the frame); a frame that is re-queued for a retry
+   is no longer freed by its pending DMA completion.
+ - rwnx_tx_flush_pending(): release the frames the firmware still owns when
+   it is reloaded on resume or the device goes away, with their DMA
+   mappings and their share of the flow-control counter.
+ - RX buffers come from ZONE_DMA32: the device takes 32-bit DMA addresses,
+   and without an IOMMU buffers above 4 GiB were bounced through swiotlb.
+ - rx_gro module parameter: deliver through gro_cells. Off by default, it
+   showed no gain in testing.
+ - Scan watchdog state and the per-frame interface pointer for the reorder
+   buffer are added to the shared structures.
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.c
+@@ -376,6 +376,32 @@
+ 	}
+ }
+ 
++/*
++ * Received data frames go up one by one with netif_receive_skb(). With
++ * rx_gro=1 they pass through GRO first (gro_cells: a per-CPU NAPI context,
++ * as the tunnel drivers use), which merges the segments of a TCP stream
++ * before they travel through the stack.
++ * It is off by default: the device does not verify checksums, so GRO has to
++ * compute them, and on the machine this was measured on (about 290 Mbit/s
++ * of TCP, a 2012 desktop CPU) throughput was the same and softirq time
++ * slightly higher with it. It may pay off on faster links or slower CPUs.
++ */
++static bool rx_gro;
++module_param(rx_gro, bool, 0644);
++MODULE_PARM_DESC(rx_gro, "Pass received data frames through GRO (default: 0)");
++
++static void rwnx_rx_deliver(struct rwnx_vif *rwnx_vif, struct sk_buff *skb)
++{
++	local_bh_disable();
++#ifdef RWNX_RX_GRO
++	if (rx_gro && rwnx_vif->gro_cells.cells)
++		gro_cells_receive(&rwnx_vif->gro_cells, skb);
++	else
++#endif
++		netif_receive_skb(skb);
++	local_bh_enable();
++}
++
+ static void rwnx_rx_data_skb_forward(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
+ 							 struct sk_buff *skb,  struct hw_rxhdr *rxhdr)
+ {
+@@ -426,9 +452,7 @@
+ 	#endif
+ 
+ 	#ifdef CONFIG_RX_NETIF_RECV_SKB //modify by aic
+-	local_bh_disable();
+-	netif_receive_skb(rx_skb);
+-	local_bh_enable();
++	rwnx_rx_deliver(rwnx_vif, rx_skb);
+ 	#else
+ 	if (in_interrupt()) {
+ 		netif_rx(rx_skb);
+@@ -611,9 +635,7 @@
+ 			#endif
+ 
+             #ifdef CONFIG_RX_NETIF_RECV_SKB //modify by aic
+-            local_bh_disable();
+-			netif_receive_skb(rx_skb);
+-            local_bh_enable();
++			rwnx_rx_deliver(rwnx_vif, rx_skb);
+ 			#else
+ 			if (in_interrupt()) {
+ 				netif_rx(rx_skb);
+@@ -1092,7 +1114,10 @@
+ 	}
+ 
+ 	put_unaligned_le32(it_present_val, it_present);
+-	pos = (void *)(it_present + 1);
++	/* Derive the cursor from the buffer, not from the it_present member:
++	 * the header fields that follow are written through it, and FORTIFY
++	 * would (rightly) see that as writing past a 4 byte field. */
++	pos = skb->data + ((u8 *)(it_present + 1) - (u8 *)rtap);
+ 
+ 	// IEEE80211_RADIOTAP_TSFT
+ 	if (hwvect) {
+@@ -1861,24 +1886,41 @@
+ #else
+ 		timer_setup(&preorder_ctrl->reord_timer, reord_timeout_handler, 0);
+ #endif
+-		INIT_WORK(&preorder_ctrl->reord_timer_work, reord_timeout_worker);
+ 	}
+ 
+ 	return reord_info;
+ }
+ 
++/*
++ * Locking of the reorder state:
++ *   rx_priv->stas_reord_lock   protects the list of per-station states and
++ *                              the life time of every reord_ctrl_info
++ *   reord_ctrl->reord_list_lock  protects one TID's pending list, taken
++ *                              inside stas_reord_lock
++ * The RX path, the flush and the teardown hold stas_reord_lock for as long
++ * as they use a reord_ctrl. The reorder timer only takes reord_list_lock, so
++ * the teardown can wait for it with timer_delete_sync() while it holds
++ * stas_reord_lock (but never reord_list_lock). Nothing here sleeps: all of
++ * it is reachable from the RX tasklet.
++ */
++static inline void reord_timer_stop_sync(struct reord_ctrl *preorder_ctrl)
++{
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
++	timer_delete_sync(&preorder_ctrl->reord_timer);
++#else
++	del_timer_sync(&preorder_ctrl->reord_timer);
++#endif
++}
++
+ int reord_flush_tid(struct aicwf_rx_priv *rx_priv, struct sk_buff *skb, u8 tid)
+ {
+ 	struct reord_ctrl_info *reord_info;
+-	struct reord_ctrl *preorder_ctrl;
++	struct reord_ctrl *preorder_ctrl = NULL;
+ 	struct rwnx_vif *rwnx_vif = (struct rwnx_vif *)rx_priv->rwnx_vif;
+ 	struct ethhdr *eh = (struct ethhdr *)(skb->data);
+ 	u8 *mac;
+-	unsigned long flags;
+-	u8 found = 0;
+ 	struct list_head *phead, *plist;
+ 	struct recv_msdu *prframe;
+-	int ret;
+ 
+ 	/* preorder_ctrl[] has 8 entries, the QoS TID field can carry 0-15 */
+ 	if (tid >= 8)
+@@ -1889,28 +1931,24 @@
+ 	else if ((rwnx_vif->wdev.iftype == NL80211_IFTYPE_AP) || (rwnx_vif->wdev.iftype == NL80211_IFTYPE_P2P_GO))
+ 		mac = eh->h_source;
+ 	else {
++		/* the caller still owns (and goes on to use) the skb */
+ 		AICWFDBG(LOGERROR, "error mode:%d!\n", rwnx_vif->wdev.iftype);
+-		dev_kfree_skb(skb);
+ 		return -1;
+ 	}
+ 
+ 	spin_lock_bh(&rx_priv->stas_reord_lock);
+ 	list_for_each_entry(reord_info, &rx_priv->stas_reord_list, list) {
+ 		if (!memcmp(mac, reord_info->mac_addr, ETH_ALEN)) {
+-			found = 1;
+ 			preorder_ctrl = &reord_info->preorder_ctrl[tid];
+ 			break;
+ 		}
+ 	}
+-	if (!found) {
++	if (!preorder_ctrl || preorder_ctrl->enable == false) {
+ 		spin_unlock_bh(&rx_priv->stas_reord_lock);
+ 		return 0;
+ 	}
+-	spin_unlock_bh(&rx_priv->stas_reord_lock);
+ 
+-	if (preorder_ctrl->enable == false)
+-		return 0;
+-	spin_lock_irqsave(&preorder_ctrl->reord_list_lock, flags);
++	spin_lock(&preorder_ctrl->reord_list_lock);
+ 	phead = &preorder_ctrl->reord_list;
+ 	while (1) {
+ 		if (list_empty(phead)) {
+@@ -1918,30 +1956,25 @@
+ 		}
+ 		plist = phead->next;
+ 		prframe = list_entry(plist, struct recv_msdu, reord_pending_list);
+-		reord_single_frame_ind(rx_priv, prframe);
+ 		list_del_init(&(prframe->reord_pending_list));
++		reord_single_frame_ind(rx_priv, prframe);
+ 	}
+ 
+ 	AICWFDBG(LOGINFO, "flush:tid=%d", tid);
+ 	preorder_ctrl->enable = false;
+-	spin_unlock_irqrestore(&preorder_ctrl->reord_list_lock, flags);
+-	if (timer_pending(&preorder_ctrl->reord_timer))
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+-		ret = timer_delete_sync(&preorder_ctrl->reord_timer);
+-#else
+-		ret = del_timer_sync(&preorder_ctrl->reord_timer);
+-#endif
+-	cancel_work_sync(&preorder_ctrl->reord_timer_work);
++	spin_unlock(&preorder_ctrl->reord_list_lock);
++	/* enable is false: a handler that is running right now does nothing */
++	reord_timer_stop_sync(preorder_ctrl);
++	spin_unlock_bh(&rx_priv->stas_reord_lock);
+ 
+ 	return 0;
+ }
+ 
++/* Called with rx_priv->stas_reord_lock held. */
+ void reord_deinit_sta(struct aicwf_rx_priv *rx_priv, struct reord_ctrl_info *reord_info)
+ {
+ 	u8 i = 0;
+-	unsigned long flags;
+ 	struct reord_ctrl *preorder_ctrl = NULL;
+-	int ret;
+ 
+ 	if (rx_priv == NULL) {
+ 		txrx_err("bad rx_priv!\n");
+@@ -1951,37 +1984,77 @@
+ 	for (i = 0; i < 8; i++) {
+ 		struct recv_msdu *req, *next;
+ 		preorder_ctrl = &reord_info->preorder_ctrl[i];
+-		spin_lock_irqsave(&preorder_ctrl->reord_list_lock, flags);
++		spin_lock_bh(&preorder_ctrl->reord_list_lock);
++		/* stops the timer handler from delivering or re-arming */
++		preorder_ctrl->enable = false;
+ 		list_for_each_entry_safe(req, next, &preorder_ctrl->reord_list, reord_pending_list) {
+ 			list_del_init(&req->reord_pending_list);
+ 			if (req->pkt != NULL)
+-				dev_kfree_skb(req->pkt);
++				kfree_skb_list(req->pkt);
+ 			req->pkt = NULL;
+ 			reord_rxframe_free(&rx_priv->freeq_lock, &rx_priv->rxframes_freequeue, &req->rxframe_list);
+ 		}
+-		spin_unlock_irqrestore(&preorder_ctrl->reord_list_lock, flags);
+-		if (timer_pending(&preorder_ctrl->reord_timer)) {
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+-			ret = timer_delete_sync(&preorder_ctrl->reord_timer);
+-#else
+-			ret = del_timer_sync(&preorder_ctrl->reord_timer);
+-#endif
+-		}
+-		cancel_work_sync(&preorder_ctrl->reord_timer_work);
++		spin_unlock_bh(&preorder_ctrl->reord_list_lock);
++		/* unconditional: the handler may be running, i.e. not pending */
++		reord_timer_stop_sync(preorder_ctrl);
+ 	}
+ 	list_del(&reord_info->list);
+ 	kfree(reord_info);
+ }
+ 
++static void reord_deliver_skb(struct rwnx_vif *rwnx_vif, struct sk_buff *skb)
++{
++	rwnx_vif->net_stats.rx_packets++;
++	rwnx_vif->net_stats.rx_bytes += skb->len;
++
++	skb->dev = rwnx_vif->ndev;
++	skb->protocol = eth_type_trans(skb, rwnx_vif->ndev);
++#ifdef AICWF_ARP_OFFLOAD
++	if (RWNX_VIF_TYPE(rwnx_vif) == NL80211_IFTYPE_STATION || RWNX_VIF_TYPE(rwnx_vif) == NL80211_IFTYPE_P2P_CLIENT) {
++		arpoffload_proc(skb, rwnx_vif);
++	}
++#endif
++	memset(skb->cb, 0, sizeof(skb->cb));
++
++#ifdef CONFIG_FILTER_TCP_ACK
++	filter_rx_tcp_ack(rwnx_vif->rwnx_hw,skb->data, cpu_to_le16(skb->len));
++#endif
++
++#ifdef CONFIG_RX_NETIF_RECV_SKB//AIDEN test
++	rwnx_rx_deliver(rwnx_vif, skb);
++#else
++	if (in_interrupt()) {
++		netif_rx(skb);
++	} else {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 18, 0)
++		netif_rx(skb);
++#else
++		netif_rx_ni(skb);
++#endif
++	}
++#endif//CONFIG_RX_NETIF_RECV_SKB
++}
++
++/*
++ * Hand one reorder entry to the stack and release it. prframe->pkt is a
++ * single frame, or the sub-frames of one A-MSDU chained through skb->next.
++ */
+ int reord_single_frame_ind(struct aicwf_rx_priv *rx_priv, struct recv_msdu *prframe)
+ {
+ 	struct list_head *rxframes_freequeue = NULL;
+-	struct sk_buff *skb = NULL;
+-	struct rwnx_vif *rwnx_vif = (struct rwnx_vif *)rx_priv->rwnx_vif;
++	struct sk_buff *skb = NULL, *next;
++	struct rwnx_vif *rwnx_vif = prframe->vif ? (struct rwnx_vif *)prframe->vif :
++						   (struct rwnx_vif *)rx_priv->rwnx_vif;
+ 
+ 	rxframes_freequeue = &rx_priv->rxframes_freequeue;
+ 	skb = prframe->pkt;
+-	
++
++	if (skb == NULL) {
++		txrx_err("skb is NULL\n");
++		reord_rxframe_free(&rx_priv->freeq_lock, rxframes_freequeue, &prframe->rxframe_list);
++		return -1;
++	}
++
+ 	#ifdef CONFIG_BR_SUPPORT
+ 		 void *br_port = NULL;
+ 
+@@ -2007,68 +2080,31 @@
+ 		 }
+ 	#endif /* CONFIG_BR_SUPPORT */
+ 
+-	if (skb == NULL) {
+-		txrx_err("skb is NULL\n");
+-		return -1;
+-	}
+-	
+ 	if(!prframe->forward) {
+ 		//printk("single: %d not forward: drop\n", prframe->seq_num);
+-		dev_kfree_skb(skb);
++		kfree_skb_list(skb);
+ 		prframe->pkt = NULL;
+ 		reord_rxframe_free(&rx_priv->freeq_lock, rxframes_freequeue, &prframe->rxframe_list);
+ 		return 0;
+ 	}
+ 
++	next = skb->next;
++	skb->next = NULL;
+ 	skb->data = prframe->rx_data;
+ 	skb_set_tail_pointer(skb, prframe->len);
+ 	skb->len = prframe->len;
++	reord_deliver_skb(rwnx_vif, skb);
+ 
+-	rwnx_vif->net_stats.rx_packets++;
+-	rwnx_vif->net_stats.rx_bytes += skb->len;
+-	//printk("netif sn=%d, len=%d\n", precv_frame->attrib.seq_num, skb->len);
+-
+-	skb->dev = rwnx_vif->ndev;
+-	skb->protocol = eth_type_trans(skb, rwnx_vif->ndev);
+-	//printk("netif_rx: %p\n", skb);
+-#ifdef AICWF_ARP_OFFLOAD
+-	if (RWNX_VIF_TYPE(rwnx_vif) == NL80211_IFTYPE_STATION || RWNX_VIF_TYPE(rwnx_vif) == NL80211_IFTYPE_P2P_CLIENT) {
+-		arpoffload_proc(skb, rwnx_vif);
++	/* remaining sub-frames of an A-MSDU */
++	while (next) {
++		skb = next;
++		next = skb->next;
++		skb->next = NULL;
++		reord_deliver_skb(rwnx_vif, skb);
+ 	}
+-#endif
+-    memset(skb->cb, 0, sizeof(skb->cb));
+ 
+-#ifdef CONFIG_FILTER_TCP_ACK
+-	filter_rx_tcp_ack(rwnx_vif->rwnx_hw,skb->data, cpu_to_le16(skb->len));
+-#endif
+-
+-#ifdef CONFIG_RX_NETIF_RECV_SKB//AIDEN test
+-    local_bh_disable();
+-	netif_receive_skb(skb);
+-    local_bh_enable();
+-#else
+-    if (in_interrupt()) {
+-        netif_rx(skb);
+-    } else {
+-    /*
+-    * If the receive is not processed inside an ISR, the softirqd must be woken explicitly to service the NET_RX_SOFTIRQ.
+-    * * In 2.6 kernels, this is handledby netif_rx_ni(), but in earlier kernels, we need to do it manually.
+-    */
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 0)
+-		netif_rx_ni(skb);
+-#else
+-		ulong flags;
+-		netif_rx(skb);
+-		local_irq_save(flags);
+-		RAISE_RX_SOFTIRQ();
+-		local_irq_restore(flags);
+-#endif
+-    }
+-#endif//CONFIG_RX_NETIF_RECV_SKB
+-    //rwnx_vif->net_stats.rx_packets++;
+-    //rwnx_vif->net_stats.rx_bytes += skb->len;
+-    prframe->pkt = NULL;
+-    reord_rxframe_free(&rx_priv->freeq_lock, rxframes_freequeue, &prframe->rxframe_list);
++	prframe->pkt = NULL;
++	reord_rxframe_free(&rx_priv->freeq_lock, rxframes_freequeue, &prframe->rxframe_list);
+ 
+ 	return 0;
+ }
+@@ -2141,6 +2177,12 @@
+ module_param(reorder_timeout, int, 0660);
+ 
+ 
++/*
++ * Reorder timeout: the hole in the sequence did not get filled in time, so
++ * give up on it and deliver what is waiting. Runs in softirq context, like
++ * the RX path, so it can deliver directly; there is no work item whose
++ * cancellation would have to sleep in the teardown paths.
++ */
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 14, 0)
+ void reord_timeout_handler (ulong data)
+ #else
+@@ -2156,57 +2198,42 @@
+ 	struct reord_ctrl *preorder_ctrl = from_timer(preorder_ctrl, t, reord_timer);
+ #endif
+ #endif
+-
+-#if 0
+-	struct aicwf_rx_priv *rx_priv = preorder_ctrl->rx_priv;
+-
+-	if (reord_rxframes_process(rx_priv, preorder_ctrl, true) == true) {
+-		mod_timer(&preorder_ctrl->reord_timer, jiffies + msecs_to_jiffies(REORDER_UPDATE_TIME));
+-	}
+-#endif
+-	if(preorder_ctrl->enable == false)
+-		return ;
+-
+-	if (!work_pending(&preorder_ctrl->reord_timer_work))
+-		schedule_work(&preorder_ctrl->reord_timer_work);
+-}
+-
+-void reord_timeout_worker(struct work_struct *work)
+-{
+-	struct reord_ctrl *preorder_ctrl = container_of(work, struct reord_ctrl, reord_timer_work);
+ 	struct aicwf_rx_priv *rx_priv = preorder_ctrl->rx_priv;
+ 
+ 	spin_lock_bh(&preorder_ctrl->reord_list_lock);
+-#if 1//AIDEN
+-	if (reord_rxframes_process(rx_priv, preorder_ctrl, true)==true) {
+-		mod_timer(&preorder_ctrl->reord_timer, jiffies + msecs_to_jiffies(reorder_timeout/*REORDER_UPDATE_TIME*/));
++	/* cleared (under this lock) by flush and teardown before they wait
++	 * for this handler */
++	if (preorder_ctrl->enable) {
++		if (reord_rxframes_process(rx_priv, preorder_ctrl, true) == true) {
++			mod_timer(&preorder_ctrl->reord_timer, jiffies + msecs_to_jiffies(reorder_timeout/*REORDER_UPDATE_TIME*/));
++		}
++		reord_rxframes_ind(rx_priv, preorder_ctrl);
+ 	}
+-#endif
+-
+-    reord_rxframes_ind(rx_priv, preorder_ctrl);
+ 	spin_unlock_bh(&preorder_ctrl->reord_list_lock);
+-
+-    return ;
+ }
+ 
++/*
++ * @skb: one frame, or the sub-frames of one A-MSDU chained through skb->next
++ * (they share the sequence number and are delivered together, in order).
++ */
+ int reord_process_unit(struct aicwf_rx_priv *rx_priv, struct sk_buff *skb, u16 seq_num, u8 tid, u8 forward)
+ {
+ 	int ret = 0;
+ 	u8 *mac;
+ 	struct recv_msdu *pframe;
+-	struct reord_ctrl *preorder_ctrl;
++	struct reord_ctrl *preorder_ctrl = NULL;
+ 	struct reord_ctrl_info *reord_info;
+ 	struct rwnx_vif *rwnx_vif = (struct rwnx_vif *)rx_priv->rwnx_vif;
+ 	struct ethhdr *eh = (struct ethhdr *)(skb->data);
+ 
+ 	if (rwnx_vif == NULL || skb->len <= 14) {
+-		dev_kfree_skb(skb);
++		kfree_skb_list(skb);
+ 		return -1;
+ 	}
+ 
+ 	pframe = reord_rxframe_alloc(&rx_priv->freeq_lock, &rx_priv->rxframes_freequeue);
+ 	if (!pframe) {
+-		dev_kfree_skb(skb);
++		kfree_skb_list(skb);
+ 		return -1;
+ 	}
+ 
+@@ -2217,7 +2244,7 @@
+ 	pframe->len = skb->len;
+ 	pframe->pkt = skb;
+ 	pframe->forward = forward;
+-	preorder_ctrl = pframe->preorder_ctrl;
++	pframe->vif = rwnx_vif;
+ 
+ 	/* TID 8-15 has no reorder state (preorder_ctrl[8]): deliver directly */
+ 	if (ntohs(eh->h_proto) == ETH_P_PAE || tid >= 8)
+@@ -2228,10 +2255,11 @@
+ 	else if ((rwnx_vif->wdev.iftype == NL80211_IFTYPE_AP) || (rwnx_vif->wdev.iftype == NL80211_IFTYPE_P2P_GO))
+ 		mac = eh->h_source;
+ 	else {
+-		dev_kfree_skb(skb);
+-		return -1;
++		ret = -1;
++		goto fail;
+ 	}
+ 
++	/* held until we are done with preorder_ctrl, see the locking comment */
+ 	spin_lock_bh(&rx_priv->stas_reord_lock);
+ 	list_for_each_entry(reord_info, &rx_priv->stas_reord_list, list) {
+ 		if (!memcmp(mac, reord_info->mac_addr, ETH_ALEN)) {
+@@ -2240,84 +2268,76 @@
+ 		}
+ 	}
+ 
+-	if (&reord_info->list == &rx_priv->stas_reord_list) {
++	if (!preorder_ctrl) {
+ 		reord_info = reord_init_sta(rx_priv, mac);
+ 		if (!reord_info) {
+ 			spin_unlock_bh(&rx_priv->stas_reord_lock);
+-			dev_kfree_skb(skb);
+-			return -1;
++			ret = -1;
++			goto fail;
+ 		}
+ 		list_add_tail(&reord_info->list, &rx_priv->stas_reord_list);
+ 		preorder_ctrl = &reord_info->preorder_ctrl[pframe->tid];
+-	} else {
+-		if (preorder_ctrl->enable == false) {
+-			preorder_ctrl->enable = true;
+-			preorder_ctrl->ind_sn = 0xffff;
+-			preorder_ctrl->wsize_b = AICWF_REORDER_WINSIZE;
+-			preorder_ctrl->rx_priv = rx_priv;
+-		}
+ 	}
+-	spin_unlock_bh(&rx_priv->stas_reord_lock);
+ 
++	spin_lock(&preorder_ctrl->reord_list_lock);
+ 	if (preorder_ctrl->enable == false) {
+-        spin_lock_bh(&preorder_ctrl->reord_list_lock);
+-		preorder_ctrl->ind_sn = pframe->seq_num;
+-		reord_single_frame_ind(rx_priv, pframe);
+-		preorder_ctrl->ind_sn = (preorder_ctrl->ind_sn + 1)%4096;
+-        spin_unlock_bh(&preorder_ctrl->reord_list_lock);
+-		return 0;
++		preorder_ctrl->enable = true;
++		preorder_ctrl->ind_sn = 0xffff;
++		preorder_ctrl->wsize_b = AICWF_REORDER_WINSIZE;
++		preorder_ctrl->rx_priv = rx_priv;
+ 	}
+ 
+-    spin_lock_bh(&preorder_ctrl->reord_list_lock);
+-    if (reord_need_check(preorder_ctrl, pframe->seq_num)) {
+-		if(pframe->rx_data[42] == 0x80){//this is rtp package
++	if (reord_need_check(preorder_ctrl, pframe->seq_num)) {
++		if(pframe->len > 42 && pframe->rx_data[42] == 0x80){//this is rtp package
+ 			if(pframe->seq_num == preorder_ctrl->ind_sn){
+ 				//printk("%s pframe->seq_num1:%d \r\n", __func__, pframe->seq_num);
+-	        	reord_single_frame_ind(rx_priv, pframe);//not need to reorder
++				reord_single_frame_ind(rx_priv, pframe);//not need to reorder
+ 			}else{
+-				printk("%s free pframe->seq_num:%d \r\n", __func__, pframe->seq_num);
+-			    if (pframe->pkt){
+-			        dev_kfree_skb(pframe->pkt);
+-			        pframe->pkt = NULL;
+-			    }
+-			   	reord_rxframe_free(&rx_priv->freeq_lock, &rx_priv->rxframes_freequeue, &pframe->rxframe_list);
++				AICWFDBG(LOGDEBUG, "%s free pframe->seq_num:%d \r\n", __func__, pframe->seq_num);
++				if (pframe->pkt){
++					kfree_skb_list(pframe->pkt);
++					pframe->pkt = NULL;
++				}
++				reord_rxframe_free(&rx_priv->freeq_lock, &rx_priv->rxframes_freequeue, &pframe->rxframe_list);
+ 			}
+ 		}else{
+ 			//printk("%s pframe->seq_num2:%d \r\n", __func__, pframe->seq_num);
+ 			reord_single_frame_ind(rx_priv, pframe);//not need to reorder
+ 		}
+ 
+-        spin_unlock_bh(&preorder_ctrl->reord_list_lock);
++		spin_unlock(&preorder_ctrl->reord_list_lock);
++		spin_unlock_bh(&rx_priv->stas_reord_lock);
+ 		return 0;
+-    }
++	}
+ 
+ 	if (reord_rxframe_enqueue(preorder_ctrl, pframe)) {
+-		spin_unlock_bh(&preorder_ctrl->reord_list_lock);
++		spin_unlock(&preorder_ctrl->reord_list_lock);
++		spin_unlock_bh(&rx_priv->stas_reord_lock);
+ 		goto fail;
+ 	}
+ 
+ 	if (reord_rxframes_process(rx_priv, preorder_ctrl, false) == true) {
+ 		if (!timer_pending(&preorder_ctrl->reord_timer)) {
+-			ret = mod_timer(&preorder_ctrl->reord_timer, jiffies + msecs_to_jiffies(reorder_timeout/*REORDER_UPDATE_TIME*/));
++			mod_timer(&preorder_ctrl->reord_timer, jiffies + msecs_to_jiffies(reorder_timeout/*REORDER_UPDATE_TIME*/));
+ 		}
+ 	} else {
+-	if (timer_pending(&preorder_ctrl->reord_timer)) {
++		/* not _sync: the handler takes reord_list_lock */
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+-			ret = timer_delete(&preorder_ctrl->reord_timer);
++		timer_delete(&preorder_ctrl->reord_timer);
+ #else
+-			ret = del_timer(&preorder_ctrl->reord_timer);
++		del_timer(&preorder_ctrl->reord_timer);
+ #endif
+ 	}
+-	}
+-	
++
+ 	reord_rxframes_ind(rx_priv, preorder_ctrl);
+-	spin_unlock_bh(&preorder_ctrl->reord_list_lock);
++	spin_unlock(&preorder_ctrl->reord_list_lock);
++	spin_unlock_bh(&rx_priv->stas_reord_lock);
+ 
+ 	return 0;
+ 
+ fail:
+ 	if (pframe->pkt) {
+-		dev_kfree_skb(pframe->pkt);
++		kfree_skb_list(pframe->pkt);
+ 		pframe->pkt = NULL;
+ 	}
+ 	reord_rxframe_free(&rx_priv->freeq_lock, &rx_priv->rxframes_freequeue, &pframe->rxframe_list);
+@@ -2455,6 +2475,8 @@
+ 	u16 len_alligned = 0;
+ 	u16 sublen = 0;
+ 	struct sk_buff *sub_skb = NULL;
++	struct sk_buff *amsdu_head = NULL, *amsdu_tail = NULL;
++	struct rwnx_vif *amsdu_vif = NULL;
+ 	bool resend = false, forward = true;
+ 	const struct ethhdr *eth;
+ #ifdef CONFIG_SUPPORT_4ADDR
+@@ -2468,10 +2490,20 @@
+ 
+ 	hw_rxhdr = (struct hw_rxhdr *)skb->data;
+ 
++	/* The station indices are filled in by the device and index
++	 * sta_table[] further down: treat anything out of range as "none". */
++	if (hw_rxhdr->flags_sta_idx != RWNX_INVALID_STA &&
++	    hw_rxhdr->flags_sta_idx >= ARRAY_SIZE(rwnx_hw->sta_table)) {
++		pr_warn_ratelimited("aic8800: rx with bad sta idx %u\n", hw_rxhdr->flags_sta_idx);
++		hw_rxhdr->flags_sta_idx = RWNX_INVALID_STA;
++	}
++	if (hw_rxhdr->flags_dst_idx != RWNX_INVALID_STA &&
++	    hw_rxhdr->flags_dst_idx >= ARRAY_SIZE(rwnx_hw->sta_table))
++		hw_rxhdr->flags_dst_idx = RWNX_INVALID_STA;
++
+ 	#ifdef AICWF_RX_REORDER
+ 	if (hw_rxhdr->is_monitor_vif) {
+ 		status = RX_STAT_MONITOR;
+-		printk("monitor rx\n");
+ 	}
+ 	#endif
+ 
+@@ -2536,6 +2568,10 @@
+ 
+ 				//Reset original skb->data pointer
+ 				skb->data = (void *)hw_rxhdr;
++				if (!skb_monitor) {
++					dev_kfree_skb(skb);
++					goto end;
++				}
+ 			}
+ 		} else {
+ 			skb->data = (void *)hw_rxhdr;
+@@ -2735,6 +2771,8 @@
+ 						len_alligned = 0;
+ 						sublen = 0;
+ 						sub_skb = NULL;
++						amsdu_head = NULL;
++						amsdu_tail = NULL;
+ 						//printk("is_len:%d, pull:%d\n", skb->len, pull_len);
+ 						while (skb->len > 16) {
+ 							sublen = (skb->data[12]<<8)|(skb->data[13]);
+@@ -2762,12 +2800,39 @@
+ 								break;
+ 							}
+ 
++#ifdef AICWF_RX_REORDER
++							/* An A-MSDU inside a block-ack session has a
++							 * place in the sequence like any other MPDU.
++							 * Collect its sub-frames and let the reorder
++							 * buffer deliver them as one unit; handing
++							 * them up right away lets them overtake the
++							 * frames still waiting for a hole to fill. */
++							if (is_qos && hw_rxhdr->flags_need_reord &&
++							    (rwnx_vif->wdev.iftype == NL80211_IFTYPE_STATION ||
++							     rwnx_vif->wdev.iftype == NL80211_IFTYPE_P2P_CLIENT)) {
++								sub_skb->priority = 256 + tid;
++								sub_skb->next = NULL;
++								if (amsdu_tail)
++									amsdu_tail->next = sub_skb;
++								else
++									amsdu_head = sub_skb;
++								amsdu_tail = sub_skb;
++								amsdu_vif = rwnx_vif;
++							} else
++#endif
+ 							if (!rwnx_rx_data_skb(rwnx_hw, rwnx_vif, sub_skb, hw_rxhdr))
+ 								dev_kfree_skb(sub_skb);
+ #endif
+ 							skb_pull(skb, len_alligned);
+ 						}
+ 						dev_kfree_skb(skb);
++#ifdef AICWF_RX_REORDER
++						if (amsdu_head) {
++							rx_priv_tmp = rx_priv;
++							rx_priv_tmp->rwnx_vif = (void *)amsdu_vif;
++							reord_process_unit(rx_priv_tmp, amsdu_head, seq_num, tid, 1);
++						}
++#endif
+ 						return 0;                 
+ 				  }
+ ////Check NETGEAR R7000 router's AMSDU packet format for compliance. end						
+@@ -2966,7 +3031,8 @@
+ 				rwnx_rx_statistic(rwnx_hw, hw_rxhdr, sta);
+ 
+ 				if (sta->vlan_idx != rwnx_vif->vif_index) {
+-					rwnx_vif = rwnx_hw->vif_table[sta->vlan_idx];
++					rwnx_vif = sta->vlan_idx < ARRAY_SIZE(rwnx_hw->vif_table) ?
++						   rwnx_hw->vif_table[sta->vlan_idx] : NULL;
+ 					if (!rwnx_vif) {
+ 						dev_kfree_skb(skb);
+ 						goto end;
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.h
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.h
+@@ -395,7 +395,6 @@
+ void reord_deinit_sta(struct aicwf_rx_priv *rx_priv, struct reord_ctrl_info *reord_info);
+ int reord_need_check(struct reord_ctrl *preorder_ctrl, u16 seq_num);
+ int reord_rxframe_enqueue(struct reord_ctrl *preorder_ctrl, struct recv_msdu *prframe);
+-void reord_timeout_worker(struct work_struct *work);
+ int reord_single_frame_ind(struct aicwf_rx_priv *rx_priv, struct recv_msdu *prframe);
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 14, 0)
+ void reord_timeout_handler (ulong data);
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_txrxif.h
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_txrxif.h
+@@ -151,7 +151,6 @@
+ 	spinlock_t reord_list_lock;
+ 	struct list_head reord_list;
+ 	struct timer_list reord_timer;
+-	struct work_struct reord_timer_work;
+ };
+ 
+ struct reord_ctrl_info {
+@@ -172,6 +171,8 @@
+ 	//for total frame list, when rxframe from busif, dequeue, when submit frame to net, enqueue
+ 	struct list_head rxframe_list;
+ 	struct reord_ctrl *preorder_ctrl;
++	/* interface the frame was received on (struct rwnx_vif *) */
++	void *vif;
+ };
+ #endif
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_irqs.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_irqs.c
+@@ -131,12 +131,21 @@
+                         uint16_t idx = txhdr->sw_hdr->idx;
+ 
+                         AICWFDBG(LOGDEBUG, "cfm idx=%d\n", idx);
+-                        if((struct rwnx_sw_txhdr *)rwnx_hw->ipc_env->txcfm[idx] != NULL) {
++                        /* The confirm handler works on the txq lists, like
++                         * the xmit path on another CPU. */
++                        spin_lock(&rwnx_hw->tx_lock);
++                        /* Is the DMA completion of this very frame still
++                         * to come? The slot may already hold a newer frame,
++                         * so a non-NULL test is not enough: that frame
++                         * would then be freed by nobody. */
++                        if (idx < IPC_TXDMA_DESC_CNT &&
++                            (struct rwnx_sw_txhdr *)rwnx_hw->ipc_env->txcfm[idx] == txhdr->sw_hdr) {
+                             txhdr->sw_hdr->cfmd = 1;
+                             aicwf_pcie_host_tx_cfm_handler(rwnx_hw->ipc_env, msg->param, 0);
+                         }
+                         else
+                             aicwf_pcie_host_tx_cfm_handler(rwnx_hw->ipc_env, msg->param, 1);
++                        spin_unlock(&rwnx_hw->tx_lock);
+                     }
+                 }
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.c
+@@ -2071,6 +2071,57 @@
+ 	return 0;
+ }
+ 
++#ifdef AICWF_PCIE_SUPPORT
++/**
++ * rwnx_tx_flush_pending - release every frame the firmware still owns
++ *
++ * @rwnx_hw: Driver main data
++ *
++ * After a firmware reload (resume) or when the device goes away, the frames
++ * that were handed to the firmware are never completed. Without this they,
++ * their DMA mappings and their share of txdata_cnt (which drives flow
++ * control) would be lost for good.
++ * The tasklet must not be running (it is killed, or bails out early while
++ * pci_suspending is set).
++ */
++void rwnx_tx_flush_pending(struct rwnx_hw *rwnx_hw)
++{
++	struct ipc_host_env_tag *env = rwnx_hw->ipc_env;
++	int i, n = 0;
++
++	if (!env)
++		return;
++
++	spin_lock_bh(&rwnx_hw->tx_lock);
++	for (i = 0; i < IPC_TXDMA_DESC_CNT; i++) {
++		struct rwnx_sw_txhdr *sw_txhdr = (struct rwnx_sw_txhdr *)env->txcfm[i];
++		struct sk_buff *skb;
++
++		if (!sw_txhdr)
++			continue;
++		env->txcfm[i] = NULL;
++		skb = sw_txhdr->skb;
++		rwnx_ipc_buf_a2e_release(rwnx_hw, &sw_txhdr->ipc_desc);
++		dma_unmap_single(rwnx_hw->dev, sw_txhdr->ipc_hostdesc.dma_addr,
++				 sw_txhdr->ipc_hostdesc.size, DMA_TO_DEVICE);
++#ifdef CONFIG_CACHE_GUARD
++		kmem_cache_free(rwnx_hw->sw_txhdr_cache, sw_txhdr);
++#else
++		kfree(sw_txhdr);
++#endif
++		dev_kfree_skb_any(skb);
++		atomic_dec(&rwnx_hw->txdata_cnt);
++		n++;
++	}
++	/* confirms for those frames will not come either */
++	memset(env->tx_host_id, 0, sizeof(env->tx_host_id));
++	spin_unlock_bh(&rwnx_hw->tx_lock);
++
++	if (n)
++		AICWFDBG(LOGINFO, "%s: dropped %d frames pending in the firmware\n", __func__, n);
++}
++#endif
++
+ /**
+  * rwnx_txdatacfm - FW callback for TX confirmation
+  *
+@@ -2194,6 +2245,12 @@
+ 		/* Reset the status */
+ 		txhdr->hw_hdr.cfm.status.value = 0;
+ 
++#ifdef AICWF_PCIE_SUPPORT
++		/* The frame goes back on the txq. If its DMA completion is
++		 * still pending, that must not free it (cfmd would tell it
++		 * to): the frame is confirmed again after the retry. */
++		sw_txhdr->cfmd = 0;
++#endif
+ 		/* The confirmed packet was part of an AMPDU and not acked
+ 		 * correctly, so reinject it in the TX path to be retried */
+ 		rwnx_tx_retry(rwnx_hw, skb, sw_txhdr, rwnx_txst);
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.h
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.h
+@@ -248,6 +248,9 @@
+ 						 u64 *cookie);
+ #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(3, 14, 0) */
+ int rwnx_txdatacfm(void *pthis, void *host_id,u8 free);
++#ifdef AICWF_PCIE_SUPPORT
++void rwnx_tx_flush_pending(struct rwnx_hw *rwnx_hw);
++#endif
+ 
+ struct rwnx_hw;
+ struct rwnx_sta;
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_utils.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_utils.c
+@@ -269,10 +269,42 @@
+  * rwnx_ipc_buf.addr points to skb structure whereas the rwnx_ipc_buf.dma_addr is the
+  * DMA address of the skb data buffer (i.e. skb->data)
+  */
++/*
++ * The device is given 32-bit DMA addresses (the IPC structures have no
++ * room for more). On a machine with memory above 4 GiB and no IOMMU a
++ * buffer from up there is bounced through swiotlb: a slot allocation and a
++ * copy of the whole 2 KiB buffer for every received frame. Taking the RX
++ * buffers from ZONE_DMA32 avoids that; where the zone does not exist the
++ * flag is ignored, and if it is exhausted we fall back to any memory.
++ */
++static struct sk_buff *rwnx_rx_alloc_skb(size_t skb_size)
++{
++    unsigned int need = SKB_DATA_ALIGN(NET_SKB_PAD + skb_size) +
++                        SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
++    struct page *page;
++    struct sk_buff *skb;
++
++    if (need > PAGE_SIZE)
++        return dev_alloc_skb(skb_size);
++
++    page = alloc_page(GFP_ATOMIC | __GFP_NOWARN | GFP_DMA32);
++    if (!page)
++        return dev_alloc_skb(skb_size);
++
++    skb = build_skb(page_address(page), PAGE_SIZE);
++    if (!skb) {
++        __free_page(page);
++        return NULL;
++    }
++    skb_reserve(skb, NET_SKB_PAD);
++
++    return skb;
++}
++
+ static int rwnx_ipc_rxskb_alloc(struct rwnx_hw *rwnx_hw,
+                                 struct rwnx_ipc_buf *buf, size_t skb_size)
+ {
+-    struct sk_buff *skb = dev_alloc_skb(skb_size);
++    struct sk_buff *skb = rwnx_rx_alloc_skb(skb_size);
+ 
+     if (unlikely(!skb)) {
+         dev_err(rwnx_hw->dev, "Allocation of RX skb failed\n");
+@@ -582,7 +614,7 @@
+  */
+ static void rwnx_elems_deallocs(struct rwnx_hw *rwnx_hw)
+ {
+-	printk("rwnx_elems_deallocs 1\n");
++	AICWFDBG(LOGINFO, "rwnx_elems_deallocs 1\n");
+     rwnx_ipc_rxbufs_dealloc(rwnx_hw);
+     rwnx_ipc_unsuprxvecs_dealloc(rwnx_hw);
+ #ifdef CONFIG_RWNX_FULLMAC
+@@ -595,7 +627,7 @@
+     rwnx_ipc_buf_dealloc(rwnx_hw, &rwnx_hw->tx_pattern);
+     rwnx_ipc_buf_dealloc(rwnx_hw, &rwnx_hw->dbgdump.buf);
+ 
+-	printk("rwnx_elems_deallocs end\n");
++	AICWFDBG(LOGINFO, "rwnx_elems_deallocs end\n");
+ }
+ 
+ /**
+@@ -1211,12 +1243,12 @@
+         aicwf_pcie_host_init(rwnx_hw->ipc_env, NULL, (struct ipc_shared_env_tag *)(rwnx_hw->pcidev->emb_shrm), rwnx_hw);
+         shared_env = (struct ipc_shared_env_tag *)(rwnx_hw->pcidev->emb_shrm);
+     }
+-    printk("sizeof struct ipc_shared_env_tag is %ld byte,  offset=%ld, %ld, %ld , txdesc %lx\n", sizeof(struct ipc_shared_env_tag),
++    AICWFDBG(LOGINFO, "sizeof struct ipc_shared_env_tag is %ld byte,  offset=%ld, %ld, %ld , txdesc %lx\n", sizeof(struct ipc_shared_env_tag),
+                                                 (u8 *)&shared_env->host_rxdesc - (u8 *)shared_env,
+                                                 (u8 *)&shared_env->host_rxbuf - (u8 *)shared_env,
+                                                 (u8 *)&shared_env->buffered - (u8 *)shared_env,
+                                                 (u8 *)&rwnx_hw->ipc_env->shared->txdesc - (u8 *)shared_env);
+-    printk("txdesc size %ld\n", sizeof(rwnx_hw->ipc_env->shared->txdesc));
++    AICWFDBG(LOGINFO, "txdesc size %ld\n", sizeof(rwnx_hw->ipc_env->shared->txdesc));
+ 
+     return 0;
+ }
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_defs.h
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_defs.h
+@@ -19,6 +19,10 @@
+ #include <linux/skbuff.h>
+ #include <net/cfg80211.h>
+ #include <linux/slab.h>
++#if IS_ENABLED(CONFIG_GRO_CELLS)
++#include <net/gro_cells.h>
++#define RWNX_RX_GRO
++#endif
+ 
+ #include "rwnx_mod_params.h"
+ #include "rwnx_debugfs.h"
+@@ -376,6 +380,10 @@
+ 	struct wireless_dev wdev;
+ 	struct net_device *ndev;
+ 	struct net_device_stats net_stats;
++#ifdef RWNX_RX_GRO
++	/* per-CPU NAPI contexts that give received frames a GRO pass */
++	struct gro_cells gro_cells;
++#endif
+ 	struct rwnx_key key[6];
+ 	atomic_t drv_conn_state;
+ 	u8 drv_vif_index;           /* Identifier of the VIF in driver */
+@@ -744,6 +752,9 @@
+ #endif
+ 	struct rwnx_survey_info survey[SCAN_CHANNEL_MAX];
+ 	struct cfg80211_scan_request *scan_request;
++	/* gives up on a scan the firmware never completes */
++	struct delayed_work scan_wd_work;
++	unsigned long scan_start;
+ 	struct rwnx_chanctx chanctx_table[NX_CHAN_CTXT_CNT];
+ 	u8 cur_chanctx;
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_tcp_ack.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_tcp_ack.c
+@@ -7,7 +7,7 @@
+ extern int intf_tx(struct rwnx_hw *priv,struct msg_buf *msg);
+ struct msg_buf *intf_tcp_alloc_msg(struct msg_buf *msg)
+ {
+-	//printk("%s \n",__func__);
++	//AICWFDBG(LOGINFO, "%s \n",__func__);
+ 	/* called from ndo_start_xmit: atomic context */
+ 	return kzalloc(sizeof(struct msg_buf), GFP_ATOMIC);
+ }
+@@ -15,7 +15,7 @@
+ void intf_tcp_drop_msg(struct rwnx_hw *priv,
+ 					    struct msg_buf *msg)
+ {
+-	//printk("%s \n",__func__);
++	//AICWFDBG(LOGINFO, "%s \n",__func__);
+ 	if (msg->skb)
+ 		dev_kfree_skb_any(msg->skb);
+ 
+@@ -28,7 +28,7 @@
+ void tcp_ack_timeout(struct timer_list *t)
+ #endif
+ {
+-	//printk("%s \n",__func__);
++	//AICWFDBG(LOGINFO, "%s \n",__func__);
+ 	struct tcp_ack_info *ack_info;
+ 	struct msg_buf *msg;
+ 	struct tcp_ack_manage *ack_m = NULL;
+@@ -71,7 +71,7 @@
+ 	struct tcp_ack_info *ack_info;
+ 	struct tcp_ack_manage *ack_m = &priv->ack_m;
+ 
+-	printk("%s \n",__func__);
++	AICWFDBG(LOGINFO, "%s \n",__func__);
+ 	memset(ack_m, 0, sizeof(struct tcp_ack_manage));
+ 	ack_m->priv = priv;
+ 	spin_lock_init(&ack_m->lock);
+@@ -104,7 +104,7 @@
+ 	struct tcp_ack_manage *ack_m = &priv->ack_m;
+ 	struct msg_buf *drop_msg = NULL;
+ 
+-	printk("%s \n",__func__);
++	AICWFDBG(LOGINFO, "%s \n",__func__);
+ 	atomic_set(&ack_m->enable, 0);
+ 
+ 	for (i = 0; i < TCP_ACK_NUM; i++) {
+@@ -166,7 +166,7 @@
+ int is_drop_tcp_ack(struct tcphdr *tcphdr, int tcp_tot_len,
+ 				unsigned short *win_scale)
+ {
+-	//printk("%s \n",__func__);
++	//AICWFDBG(LOGINFO, "%s \n",__func__);
+ 	int drop = 1;
+ 	int len = tcphdr->doff * 4;
+ 	unsigned char *ptr;
+@@ -577,7 +577,7 @@
+ 			       struct msg_buf *msgbuf,
+ 			       unsigned char *buf, unsigned int plen)
+ {
+-	//printk("%s \n",__func__);
++	//AICWFDBG(LOGINFO, "%s \n",__func__);
+ 	int ret = 0;
+ 	int index, drop;
+ 	unsigned short win_scale = 0;
