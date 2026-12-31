@@ -1,0 +1,853 @@
+Description: pcie: cfg80211 error paths, scan watchdog, locking
+ - rwnx_cfg80211_init(): release the IPC environment, DMA pools, command
+   queue, workqueue and TCP-ACK state on the error paths.
+ - Scan watchdog: complete (as aborted) a scan the firmware never reports
+   as finished after 20 s, so scanning is not blocked until a reload.
+ - scan_request is only looked at under cb_lock (rwnx_abort_scan()); a
+   failing cancel request no longer leaves a completed request behind.
+ - Hold the wiphy mutex around cfg80211_register_netdevice() for the
+   interface the driver creates itself. (Not on the unregister side: closing
+   an interface that is up makes cfg80211 take that mutex.)
+ - Remain-on-channel: every access to roc_elem is under cb_lock, and the
+   element is freed by whoever clears the pointer.
+ - Do not dereference wiphy->regd without checking it (and under RCU).
+ - Channel survey: off-by-one in the index check; an unknown frequency
+   from the firmware is ignored instead of hitting BUG_ON().
+ - PS change / traffic request indications: validate the station index
+   before it is used, including in the debug print.
+ - External auth: clamp the SSID length.
+ - gro_cells set-up for data interfaces (see rx_gro).
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -1093,6 +1093,10 @@
+ 					return -EIO;
+ 				}
+ 
++				/* the index comes from the firmware and is used on vif_table[] */
++				if (add_if_cfm.inst_nbr >= NX_VIRT_DEV_MAX)
++					return -EIO;
++
+ 				/* Save the index retrieved from LMAC */
+ 				spin_lock_bh(&rwnx_hw->cb_lock);
+ 				rwnx_hw->p2p_dev_vif->vif_index = add_if_cfm.inst_nbr;
+@@ -1134,6 +1138,10 @@
+ 			return -EIO;
+ 		}
+ 
++		/* the index comes from the firmware and is used on vif_table[] */
++		if (add_if_cfm.inst_nbr >= NX_VIRT_DEV_MAX)
++			return -EIO;
++
+ 		/* Save the index retrieved from LMAC */
+ 		spin_lock_bh(&rwnx_hw->cb_lock);
+ 		rwnx_vif->vif_index = add_if_cfm.inst_nbr;
+@@ -1177,11 +1185,89 @@
+  * - Reset FW if this is the last interface opened
+  */
+ 
++/*
++ * Complete (as aborted) the scan that cfg80211 is waiting for, if there is
++ * one and it belongs to @wdev (NULL: any). scan_request is also completed
++ * by the scan-done indication in the RX tasklet, so it is only ever touched
++ * under cb_lock; the caller still has to cancel the scan in the firmware.
++ */
++static bool rwnx_abort_scan(struct rwnx_hw *rwnx_hw, struct wireless_dev *wdev)
++{
++	bool aborted = false;
++
++	spin_lock_bh(&rwnx_hw->cb_lock);
++	if (rwnx_hw->scan_request && (!wdev || rwnx_hw->scan_request->wdev == wdev)) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
++		struct cfg80211_scan_info info = {
++			.aborted = true,
++		};
++
++		cfg80211_scan_done(rwnx_hw->scan_request, &info);
++#else
++		cfg80211_scan_done(rwnx_hw->scan_request, true);
++#endif
++		rwnx_hw->scan_request = NULL;
++		aborted = true;
++	}
++	spin_unlock_bh(&rwnx_hw->cb_lock);
++
++	return aborted;
++}
++
++/*
++ * Scan watchdog. cfg80211 allows one scan at a time and waits for
++ * cfg80211_scan_done() without a timeout of its own: if the firmware never
++ * reports the end of a scan, scanning (and with it roaming and reconnecting)
++ * stays blocked until the module is reloaded.
++ */
++#define RWNX_SCAN_TIMEOUT_MS	20000
++
++static void rwnx_scan_watchdog(struct work_struct *work)
++{
++	struct rwnx_hw *rwnx_hw = container_of(work, struct rwnx_hw, scan_wd_work.work);
++
++	/* a newer scan re-arms the work; only an overdue one is given up */
++	if (time_before(jiffies, rwnx_hw->scan_start + msecs_to_jiffies(RWNX_SCAN_TIMEOUT_MS)))
++		return;
++
++	if (!rwnx_abort_scan(rwnx_hw, NULL))
++		return;
++
++	wiphy_warn(rwnx_hw->wiphy, "scan did not finish within %d s, aborted\n",
++		   RWNX_SCAN_TIMEOUT_MS / 1000);
++	scanning = 0;
++	rwnx_send_scanu_cancel_req(rwnx_hw, NULL);
++}
++
++extern char default_ccode[];
++
++/*
++ * Country code currently in force. wiphy->regd is only set when the wiphy
++ * has a regulatory domain of its own (and it is RCU protected); without one
++ * fall back to what the regulatory notifier saw last, then to the default.
++ */
++static void rwnx_get_alpha2(struct rwnx_hw *rwnx_hw, char alpha2[3])
++{
++	const struct ieee80211_regdomain *regd;
++
++	rcu_read_lock();
++	regd = rcu_dereference(rwnx_hw->wiphy->regd);
++	if (regd)
++		memcpy(alpha2, regd->alpha2, 2);
++	else if (rwnx_hw->last_alpha2[0])
++		memcpy(alpha2, rwnx_hw->last_alpha2, 2);
++	else
++		memcpy(alpha2, default_ccode, 2);
++	rcu_read_unlock();
++	alpha2[2] = 0;
++}
++
+ static int rwnx_close (struct net_device * dev)
+ {
+ 	struct rwnx_vif * rwnx_vif = netdev_priv (dev);
+ 	struct rwnx_hw * rwnx_hw = rwnx_vif->rwnx_hw;
+ 	int ret;
++	bool scan_aborted = false;
+ 
+ #if defined (AICWF_USB_SUPPORT)
+ 	struct aicwf_bus * bus_if = NULL;
+@@ -1217,37 +1303,33 @@
+ 	rwnx_radar_cancel_cac (&rwnx_hw->radar);
+ 
+ 	/* Abort scan request on the vif */
+-	if (rwnx_hw->scan_request && rwnx_hw->scan_request->wdev == &rwnx_vif->wdev) {
+-		spin_lock_bh(&rwnx_hw->cb_lock);
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+-		info.aborted = true;
+-//		struct cfg80211_scan_info info =
+-//		{
+-//			.aborted = true,
+-//		};
+-
+-		cfg80211_scan_done (rwnx_hw->scan_request, &info);
+-#else
+-		cfg80211_scan_done (rwnx_hw->scan_request, true);
+-#endif
+-
+-		rwnx_hw->scan_request = NULL;
+-		spin_unlock_bh(&rwnx_hw->cb_lock);
++	scan_aborted = rwnx_abort_scan(rwnx_hw, &rwnx_vif->wdev);
++	if (scan_aborted) {
+ 		ret = rwnx_send_scanu_cancel_req (rwnx_hw, NULL);
+-		mdelay (35);//make sure firmware take affect
++		msleep (35);//make sure firmware take affect
+ 
+ 		if (ret)
+ 			printk ("scanu_cancel fail\n");
+ 	}
+ 
+-	if (rwnx_hw->roc_elem && (rwnx_hw->roc_elem->wdev == &rwnx_vif->wdev))
+-		{
+-			printk (KERN_CRIT "%s clear roc\n", __func__);
++	/* roc_elem is shared with the RX tasklet (channel switch and RoC
++	 * expiry indications): every access is under cb_lock, and whoever
++	 * clears the pointer owns the element. */
++	{
++		struct rwnx_roc_elem *roc_elem = NULL;
+ 
++		spin_lock_bh(&rwnx_hw->cb_lock);
++		if (rwnx_hw->roc_elem && (rwnx_hw->roc_elem->wdev == &rwnx_vif->wdev)) {
+ 			/* Initialize RoC element pointer to NULL, indicate that RoC can be started */
+-			kfree (rwnx_hw->roc_elem);
+-			rwnx_hw->roc_elem	= NULL;
++			roc_elem = rwnx_hw->roc_elem;
++			rwnx_hw->roc_elem = NULL;
+ 		}
++		spin_unlock_bh(&rwnx_hw->cb_lock);
++		if (roc_elem) {
++			AICWFDBG(LOGINFO, "%s clear roc\n", __func__);
++			kfree(roc_elem);
++		}
++	}
+ 
+ 	rwnx_vif->up = false;
+ 
+@@ -1378,7 +1460,12 @@
+ 							rwnx_send_me_config_req (rwnx_hw);
+ 
+ 							// Set channel parameters to firmware
+-							rwnx_send_me_chan_config_req (rwnx_hw, rwnx_hw->wiphy->regd->alpha2);
++							{
++								char alpha2[3];
++
++								rwnx_get_alpha2(rwnx_hw, alpha2);
++								rwnx_send_me_chan_config_req (rwnx_hw, alpha2);
++							}
+ 
+ #ifdef CONFIG_CHIP_REBOOT
+ 							rwnx_send_reboot (rwnx_hw);
+@@ -1504,7 +1591,27 @@
+ 	return ret;
+ }
+ 
++#ifdef RWNX_RX_GRO
++static int rwnx_ndo_init(struct net_device *dev)
++{
++	struct rwnx_vif *vif = netdev_priv(dev);
++
++	return gro_cells_init(&vif->gro_cells, dev);
++}
++
++static void rwnx_ndo_uninit(struct net_device *dev)
++{
++	struct rwnx_vif *vif = netdev_priv(dev);
++
++	gro_cells_destroy(&vif->gro_cells);
++}
++#endif
++
+ static const struct net_device_ops rwnx_netdev_ops = {
++#ifdef RWNX_RX_GRO
++	.ndo_init               = rwnx_ndo_init,
++	.ndo_uninit             = rwnx_ndo_uninit,
++#endif
+ 	.ndo_open               = rwnx_open,
+ 	.ndo_stop               = rwnx_close,
+ #if LINUX_VERSION_CODE <  KERNEL_VERSION(5, 15, 0)
+@@ -1835,7 +1942,12 @@
+ 	unsigned long current_jiffies = jiffies;
+ 	unsigned long elapsed_time;
+ 
+-	r_idx = get_ccode_region(rwnx_hw->wiphy->regd->alpha2);
++	{
++		char alpha2[3];
++
++		rwnx_get_alpha2(rwnx_hw, alpha2);
++		r_idx = get_ccode_region(alpha2);
++	}
+ 	//printk("r_idx: %d, ap_freq: %d\n", r_idx, vif->ap.ap_freq);
+ 	if ((r_idx == REGIONS_ETSI || r_idx == REGIONS_DEFAULT) && vif->ap.ap_freq >= 5735)
+ 		lp_freq = true;
+@@ -2023,7 +2135,7 @@
+ 	int vif_idx = -1;
+ 	int i;
+ 
+-	printk("rwnx_virtual_interface_add: %d, %s\n", type, name);
++	AICWFDBG(LOGINFO, "rwnx_virtual_interface_add: %d, %s\n", type, name);
+ 
+ 	if (type == NL80211_IFTYPE_AP_VLAN) {
+ 		min_idx = NX_VIRT_DEV_MAX;
+@@ -2054,7 +2166,7 @@
+ 	wdev->wiphy = rwnx_hw->wiphy;
+ 	wdev->iftype = type;
+ 
+-	printk("rwnx_virtual_interface_add, ifname=%s, wdev=%p, vif_idx=%d\n", name, wdev, vif_idx);
++	AICWFDBG(LOGINFO, "rwnx_virtual_interface_add, ifname=%s, wdev=%p, vif_idx=%d\n", name, wdev, vif_idx);
+ 
+ 	#ifndef CONFIG_USE_P2P0
+ 	vif->is_p2p_vif = 1;
+@@ -2090,7 +2202,7 @@
+ 	memcpy(vif->wdev.address, rwnx_hw->wiphy->perm_addr, ETH_ALEN);
+ 	vif->wdev.address[0] |= 0x02;
+ 	vif->wdev.address[0] ^= (vif_idx << 2);
+-	printk("p2p dev addr=%x %x %x %x %x %x\n", vif->wdev.address[0], vif->wdev.address[1], \
++	AICWFDBG(LOGINFO, "p2p dev addr=%x %x %x %x %x %x\n", vif->wdev.address[0], vif->wdev.address[1], \
+ 		vif->wdev.address[2], vif->wdev.address[3], vif->wdev.address[4], vif->wdev.address[5]);
+ 
+ 	return wdev;
+@@ -2300,22 +2412,12 @@
+ 	//if (type == NL80211_IFTYPE_AP || type == NL80211_IFTYPE_P2P_GO) {
+ 	if (vif->up) {
+ 	    /* Abort scan request on the vif */
+-	    if (vif->rwnx_hw->scan_request &&
+-		vif->rwnx_hw->scan_request->wdev == &vif->wdev) {
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+-		struct cfg80211_scan_info info = {
+-			.aborted = true,
+-		};
+-		cfg80211_scan_done(vif->rwnx_hw->scan_request, &info);
+-#else
+-		cfg80211_scan_done(vif->rwnx_hw->scan_request, true);
+-#endif
++	    if (rwnx_abort_scan(vif->rwnx_hw, &vif->wdev)) {
+ 		ret = rwnx_send_scanu_cancel_req(vif->rwnx_hw, NULL);
+ 		if (ret) {
+ 			printk("scanu_cancel fail\n");
+ 			return ret;
+ 		}
+-		vif->rwnx_hw->scan_request = NULL;
+ 	    }
+ 	    ret = rwnx_send_remove_if(vif->rwnx_hw, vif->vif_index, false);
+ 	    if (ret) {
+@@ -2335,6 +2437,10 @@
+ 	    }
+ 
+ 	    printk("change_if to %d \n", add_if_cfm.inst_nbr);
++	    /* the index comes from the firmware and is used on vif_table[] */
++	    if (add_if_cfm.inst_nbr >= NX_VIRT_DEV_MAX)
++	    	return -EIO;
++
+ 	    /* Save the index retrieved from LMAC */
+ 	    spin_lock_bh(&vif->rwnx_hw->cb_lock);
+ 	    vif->vif_index = add_if_cfm.inst_nbr;
+@@ -2350,7 +2456,7 @@
+ 	int ret = 0;
+ 
+ 	//do nothing
+-	printk("P2P interface started\n");
++	AICWFDBG(LOGINFO, "P2P interface started\n");
+ 
+ 	return ret;
+ }
+@@ -2363,18 +2469,7 @@
+ 
+ 	printk("%s\n", __func__);
+ 	/* Abort scan request on the vif */
+-	if (rwnx_hw->scan_request &&
+-		rwnx_hw->scan_request->wdev == &rwnx_vif->wdev) {
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+-		struct cfg80211_scan_info info = {
+-						.aborted = true,
+-				};
+-
+-		cfg80211_scan_done(rwnx_hw->scan_request, &info);
+-#else
+-		cfg80211_scan_done(rwnx_hw->scan_request, true);
+-#endif
+-		rwnx_hw->scan_request = NULL;
++	if (rwnx_abort_scan(rwnx_hw, &rwnx_vif->wdev)) {
+ 		ret = rwnx_send_scanu_cancel_req(rwnx_hw, NULL);
+ 		if (ret)
+ 			printk("scanu_cancel fail\n");
+@@ -2443,8 +2538,12 @@
+ #ifdef CONFIG_WS
+ 	rwnx_pm_stay_awake_pc(rwnx_hw);
+ #endif
++	rwnx_hw->scan_start = jiffies;
++	mod_delayed_work(system_wq, &rwnx_hw->scan_wd_work,
++			 msecs_to_jiffies(RWNX_SCAN_TIMEOUT_MS) + 1);
+ 	error = rwnx_send_scanu_req(rwnx_hw, rwnx_vif, request);
+ 	if (error) {
++		cancel_delayed_work(&rwnx_hw->scan_wd_work);
+ 		spin_lock_bh(&rwnx_hw->cb_lock);
+ 		if (rwnx_hw->scan_request == request)
+ 			rwnx_hw->scan_request = NULL;
+@@ -2996,7 +3095,7 @@
+ 				sta->uapsd_tids &= ~(1 << tid);
+ 		}
+ 		memcpy(sta->mac_addr, mac, ETH_ALEN);
+-#ifdef CONFIG_DEBUG_FS
++#ifdef CONFIG_RWNX_DEBUGFS
+ 		rwnx_dbgfs_register_rc_stat(rwnx_hw, sta);
+ #endif
+ 
+@@ -3465,7 +3564,7 @@
+ 						sta->uapsd_tids &= ~(1 << tid);
+ 				}
+ 				memcpy(sta->mac_addr, mac, ETH_ALEN);
+-#ifdef CONFIG_DEBUG_FS
++#ifdef CONFIG_RWNX_DEBUGFS
+ 				rwnx_dbgfs_register_rc_stat(rwnx_hw, sta);
+ #endif
+ 				/* Ensure that we won't process PS change or channel switch ind*/
+@@ -4113,7 +4212,7 @@
+ 		}
+ 	}
+ 
+-	printk("remain:%d,%d,%d\n", rwnx_vif->vif_index, rwnx_vif->is_p2p_vif, rwnx_hw->is_p2p_alive);
++	AICWFDBG(LOGINFO, "remain:%d,%d,%d\n", rwnx_vif->vif_index, rwnx_vif->is_p2p_vif, rwnx_hw->is_p2p_alive);
+ #ifdef CONFIG_USE_P2P0
+ 	if (rwnx_vif->is_p2p_vif) {
+ #else
+@@ -4129,6 +4228,10 @@
+ 				return -EIO;
+ 			}
+ 
++			/* the index comes from the firmware and is used on vif_table[] */
++			if (add_if_cfm.inst_nbr >= NX_VIRT_DEV_MAX)
++				return -EIO;
++
+ 			/* Save the index retrieved from LMAC */
+ 			spin_lock_bh(&rwnx_hw->cb_lock);
+ 			rwnx_vif->vif_index = add_if_cfm.inst_nbr;
+@@ -4173,24 +4276,35 @@
+ 	/* Initialize the OFFCHAN TX queue to allow off-channel transmissions */
+ 	rwnx_txq_offchan_init(rwnx_vif);
+ 
+-	/* Forward the information to the FMAC */
++	/* Forward the information to the FMAC. Publish the element first: the
++	 * channel switch indication can beat the confirm. The check at the
++	 * top was only advisory; this one decides. */
++	spin_lock_bh(&rwnx_hw->cb_lock);
++	if (rwnx_hw->roc_elem) {
++		spin_unlock_bh(&rwnx_hw->cb_lock);
++		kfree(roc_elem);
++		rwnx_txq_offchan_deinit(rwnx_vif);
++		return -EBUSY;
++	}
+ 	rwnx_hw->roc_elem = roc_elem;
++	spin_unlock_bh(&rwnx_hw->cb_lock);
+ 	error = rwnx_send_roc(rwnx_hw, rwnx_vif, chan, duration, &roc_cfm);
+ 
+ 	/* If no error, keep all the information for handling of end of procedure */
+ 	if (error == 0) {
+ 		/* Set the cookie value */
+ 		*cookie = (u64)(rwnx_hw->roc_cookie_cnt);
+-		if (roc_cfm.status) {
+-			// failed to roc
++		if (roc_cfm.status)
++			error = -EBUSY;	// failed to roc
++	}
++	if (error) {
++		/* Free the element, unless somebody else already took it */
++		spin_lock_bh(&rwnx_hw->cb_lock);
++		if (rwnx_hw->roc_elem == roc_elem)
+ 			rwnx_hw->roc_elem = NULL;
+-			kfree(roc_elem);
+-			rwnx_txq_offchan_deinit(rwnx_vif);
+-			return -EBUSY;
+-		}
+-	} else {
+-		/* Free the allocated element */
+-		rwnx_hw->roc_elem = NULL;
++		else
++			roc_elem = NULL;
++		spin_unlock_bh(&rwnx_hw->cb_lock);
+ 		kfree(roc_elem);
+ 		rwnx_txq_offchan_deinit(rwnx_vif);
+ 	}
+@@ -4391,6 +4505,8 @@
+ 	#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(3, 14, 0) */
+ 	struct ieee80211_mgmt *mgmt = (void *)buf;
+ 	bool ap = false;
++	bool roc_pending, roc_same_vif = false;
++	u32 roc_freq = 0;
+ 	#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 14, 0))
+ 	bool offchan = false;
+ 	#endif
+@@ -4443,14 +4559,20 @@
+ 	}
+ 
+ 	/* Check that a RoC is already pending */
+-	if (rwnx_hw->roc_elem) {
++	spin_lock_bh(&rwnx_hw->cb_lock);
++	roc_pending = rwnx_hw->roc_elem != NULL;
++	if (roc_pending) {
+ 		/* Get VIF used for current ROC */
+ 		struct rwnx_vif *rwnx_roc_vif = container_of(rwnx_hw->roc_elem->wdev, struct rwnx_vif, wdev);//netdev_priv(rwnx_hw->roc_elem->wdev->netdev);
+ 
++		roc_freq = rwnx_hw->roc_elem->chan->center_freq;
++		roc_same_vif = rwnx_vif->vif_index == rwnx_roc_vif->vif_index;
++	}
++	spin_unlock_bh(&rwnx_hw->cb_lock);
++	if (roc_pending) {
+ 		/* Check if RoC channel is the same than the required one */
+-		if ((rwnx_hw->roc_elem->chan->center_freq != channel->center_freq)
+-			|| (rwnx_vif->vif_index != rwnx_roc_vif->vif_index)) {
+-			printk("mgmt rx chan invalid: %d, %d", rwnx_hw->roc_elem->chan->center_freq, channel->center_freq);
++		if ((roc_freq != channel->center_freq) || !roc_same_vif) {
++			printk("mgmt rx chan invalid: %d, %d", roc_freq, channel->center_freq);
+ 			return -EINVAL;
+ 		}
+ 	} else {
+@@ -4825,7 +4947,7 @@
+ 
+ 		/* Set TDLS not active */
+ 		rwnx_vif->sta.tdls_sta->tdls.active = false;
+-#ifdef CONFIG_DEBUG_FS
++#ifdef CONFIG_RWNX_DEBUGFS
+ 		rwnx_dbgfs_unregister_rc_stat(rwnx_hw, rwnx_vif->sta.tdls_sta);
+ #endif
+ 		// Remove TDLS station
+@@ -5699,6 +5821,10 @@
+ {
+ 	struct rwnx_vif *rwnx_vif, *tmp;
+ 
++	/* RTNL only, as when cfg80211 calls del_virtual_intf. The wiphy mutex
++	 * must NOT be held here: unregistering an interface that is up closes
++	 * it, and cfg80211's netdev notifier takes that mutex itself
++	 * (cfg80211_leave), which would dead-lock the unload. */
+ 	rtnl_lock();
+ 	list_for_each_entry_safe(rwnx_vif, tmp, &rwnx_hw->vifs, list) {
+ 		rwnx_cfg80211_del_iface(rwnx_hw->wiphy, &rwnx_vif->wdev);
+@@ -5724,9 +5850,6 @@
+ 	struct rwnx_hw *rwnx_hw = wiphy_priv(wiphy);
+ 	const char *alpha2 = request->alpha2;
+ 	enum nl80211_reg_initiator initiator = request->initiator;
+-
+-    printk("%s Enter\r\n", __func__);
+-
+ 	int delta_min = 100;
+ 	ktime_t now = ktime_get();
+ 
+@@ -5932,6 +6055,9 @@
+ 	struct mm_set_vendor_swconfig_cfm swconfig_cfm;
+ #endif
+ 	char fw_path[200];
++	bool aic_inited = false;
++	bool scan_wd_inited = false;
++	bool tcp_ack_inited __maybe_unused = false;
+ 	(void)addr_str;
+ 
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+@@ -5988,15 +6114,19 @@
+ 	if ((ret = rwnx_platform_on(rwnx_hw, NULL)))
+ 		goto err_platon;
+ 
+-	printk("rwnx_platform_on done \n");
++	AICWFDBG(LOGINFO, "rwnx_platform_on done \n");
+ 	rwnx_hw->mod_params = &rwnx_mod_params;
+ 	rwnx_hw->tcp_pacing_shift = 7;
+ 
+ 	if(rwnx_init_aic(rwnx_hw)) {
+ 		printk("init aic fail\n");
+ 		ret = -ENOMEM;
++		/* rwnx_init_aic() released what it had allocated; only the
++		 * command queue it set up afterwards is left */
++		rwnx_cmd_mgr_deinit(rwnx_hw->cmd_mgr);
+ 		goto err_cache;
+    	}
++	aic_inited = true;
+ 	/* set device pointer for wiphy */
+ 	set_wiphy_dev(wiphy, rwnx_hw->dev);
+ 
+@@ -6013,6 +6143,7 @@
+ 	wifi_fail = 0;
+ #ifdef CONFIG_FILTER_TCP_ACK
+ 	tcp_ack_init(rwnx_hw);
++	tcp_ack_inited = true;
+ #endif
+ 
+ #if 0
+@@ -6067,6 +6198,8 @@
+ #ifdef CONFIG_WS
+ 	spin_lock_init(&rwnx_hw->pcidev->ws_lock);
+ #endif
++	INIT_DELAYED_WORK(&rwnx_hw->scan_wd_work, rwnx_scan_watchdog);
++	scan_wd_inited = true;
+ 	INIT_WORK(&rwnx_hw->apmStalossWork, apm_staloss_work_process);
+ 	rwnx_hw->apmStaloss_wq = create_singlethread_workqueue("apmStaloss_wq");
+ 	if (!rwnx_hw->apmStaloss_wq) {
+@@ -6286,7 +6419,7 @@
+ 
+ 	*platform_data = rwnx_hw;
+ 
+-#ifdef CONFIG_DEBUG_FS
++#ifdef CONFIG_RWNX_DEBUGFS
+ 	ret = rwnx_dbgfs_register(rwnx_hw, "rwnx");
+ 	if (ret) {
+ 		wiphy_err(wiphy, "Failed to register debugfs entries");
+@@ -6294,11 +6427,18 @@
+ 	}
+ #endif
+ 	rtnl_lock();
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
++	/* cfg80211_register_netdevice() requires the wiphy mutex as well */
++	wiphy_lock(wiphy);
++#endif
+ 
+ 	/* Add an initial station interface */
+ 	vif = rwnx_interface_add(rwnx_hw, "wlan%d", NET_NAME_UNKNOWN,
+ 								NL80211_IFTYPE_STATION, NULL);
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
++	wiphy_unlock(wiphy);
++#endif
+ 	rtnl_unlock();
+ 
+ 	if (!vif) {
+@@ -6390,7 +6530,7 @@
+ 	return 0;
+ 
+ err_add_interface:
+-#ifdef CONFIG_DEBUG_FS
++#ifdef CONFIG_RWNX_DEBUGFS
+ 	rwnx_dbgfs_unregister(rwnx_hw);
+ err_debugfs:
+ #endif
+@@ -6398,12 +6538,10 @@
+ err_register_wiphy:
+ err_lmac_reqs:
+ 	printk("err_lmac_reqs\n");
++	rwnx_radar_detection_deinit(&rwnx_hw->radar);
+ 	rwnx_platform_off(rwnx_hw, NULL);
+ err_platon:
+ //err_config:
+-#ifdef CONFIG_CACHE_GUARD
+-	kmem_cache_destroy(rwnx_hw->sw_txhdr_cache);
+-#endif
+ err_cache:
+ #ifdef AICWF_PCIE_SUPPORT
+ 	/* rwnx_hw lives inside the wiphy: hide it from the irq handler first */
+@@ -6411,6 +6549,29 @@
+ 	synchronize_irq(rwnx_plat->pcidev->pci_dev->irq);
+ 	tasklet_kill(&rwnx_hw->task);
+ 	tasklet_kill(&rwnx_hw->task_txrestart);
++#endif
++	/* rwnx_hw was zeroed by wiphy_new(): everything below copes with a
++	 * step that was never reached */
++	if (scan_wd_inited)
++		cancel_delayed_work_sync(&rwnx_hw->scan_wd_work);
++	if (rwnx_hw->apmStaloss_wq)
++		destroy_workqueue(rwnx_hw->apmStaloss_wq);
++#ifdef CONFIG_FILTER_TCP_ACK
++	if (tcp_ack_inited)
++		tcp_ack_deinit(rwnx_hw);
++#endif
++	if (aic_inited) {
++		/* command queue + its workqueue, DMA pools, ipc_env */
++		rwnx_cmd_mgr_deinit(rwnx_hw->cmd_mgr);
++		rwnx_aic_deinit(rwnx_hw);
++	} else {
++		kfree(rwnx_hw->ipc_env);
++		rwnx_hw->ipc_env = NULL;
++	}
++#ifdef CONFIG_CACHE_GUARD
++	kmem_cache_destroy(rwnx_hw->sw_txhdr_cache);
++#endif
++#ifdef AICWF_PCIE_SUPPORT
+ 	rwnx_plat->pcidev->rwnx_hw = NULL;
+ #endif
+ 	wiphy_free(wiphy);
+@@ -6477,13 +6638,15 @@
+ 	cancel_work_sync(&rwnx_hw->pwrloss_work);
+ #endif
+ 
+-#ifdef CONFIG_DEBUG_FS
++#ifdef CONFIG_RWNX_DEBUGFS
+ 	rwnx_dbgfs_unregister(rwnx_hw);
+ #endif
+ 	flush_workqueue(rwnx_hw->apmStaloss_wq);
+ 	destroy_workqueue(rwnx_hw->apmStaloss_wq);
+ 
+ 	rwnx_wdev_unregister(rwnx_hw);
++	/* the interfaces are gone, nothing can start a scan any more */
++	cancel_delayed_work_sync(&rwnx_hw->scan_wd_work);
+ 
+ 	if(rwnx_hw->wiphy && rwnx_hw->wiphy->registered){
+ #ifdef CONFIG_RFKILL_POLL
+@@ -6494,12 +6657,16 @@
+ 
+ 	rwnx_radar_detection_deinit(&rwnx_hw->radar);
+ 	rwnx_platform_off(rwnx_hw, NULL);
+-#ifdef CONFIG_CACHE_GUARD
+-	kmem_cache_destroy(rwnx_hw->sw_txhdr_cache);
+-#endif
+ #ifdef CONFIG_FILTER_TCP_ACK
+ 	tcp_ack_deinit(rwnx_hw);
+ #endif
++#ifdef AICWF_PCIE_SUPPORT
++	/* frames the firmware never completed; needs sw_txhdr_cache */
++	rwnx_tx_flush_pending(rwnx_hw);
++#endif
++#ifdef CONFIG_CACHE_GUARD
++	kmem_cache_destroy(rwnx_hw->sw_txhdr_cache);
++#endif
+ 	rwnx_aic_deinit(rwnx_hw);
+ 	wiphy_free(rwnx_hw->wiphy);
+ }
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_rx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_rx.c
+@@ -45,7 +45,9 @@
+ 		}
+ 	}
+ 
+-	BUG_ON(1);
++	/* a frequency the firmware reports but the wiphy does not know is no
++	 * reason to take the machine down */
++	return -1;
+ 
+ exit:
+ 	// Channel has been found, return the index
+@@ -105,13 +107,16 @@
+ 		}
+ 	} else {
+ 		/* Retrieve the allocated RoC element */
+-		struct rwnx_roc_elem *roc_elem = rwnx_hw->roc_elem;
++		struct rwnx_roc_elem *roc_elem;
+ 		/* Get VIF on which RoC has been started */
+ 		//rwnx_vif = netdev_priv(roc_elem->wdev->netdev);
+ 
+ 		/* For debug purpose (use ftrace kernel option) */
+ 		//trace_switch_roc(rwnx_vif->vif_index);
+ 
++		/* shared with the cfg80211 callbacks, see rwnx_close() */
++		spin_lock_bh(&rwnx_hw->cb_lock);
++		roc_elem = rwnx_hw->roc_elem;
+ 		if(roc_elem) {
+ 			/* If mgmt_roc is true, remain on channel has been started by ourself */
+ 			if (!roc_elem->mgmt_roc) {
+@@ -123,8 +128,9 @@
+ 			/* Keep in mind that we have switched on the channel */
+ 			roc_elem->on_chan = true;
+ 		} else {
+-			printk("roc_elem == null\n");
++			AICWFDBG(LOGINFO, "roc_elem == null\n");
+ 		}
++		spin_unlock_bh(&rwnx_hw->cb_lock);
+ 		// Enable traffic on OFF channel queue
+ 		rwnx_txq_offchan_start(rwnx_hw);
+ 	}
+@@ -207,12 +213,18 @@
+ {
+ #ifdef CONFIG_RWNX_FULLMAC
+ 	/* Retrieve the allocated RoC element */
+-	struct rwnx_roc_elem *roc_elem = rwnx_hw->roc_elem;
++	struct rwnx_roc_elem *roc_elem;
+ 	/* Get VIF on which RoC has been started */
+ 	struct rwnx_vif *rwnx_vif;
+ 
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
++	/* take the element over: from here on it is ours to free */
++	spin_lock_bh(&rwnx_hw->cb_lock);
++	roc_elem = rwnx_hw->roc_elem;
++	rwnx_hw->roc_elem = NULL;
++	spin_unlock_bh(&rwnx_hw->cb_lock);
++
+ 	if (!roc_elem)
+ 		return 0;
+ 
+@@ -241,7 +253,6 @@
+ 
+ 	/* Free the allocated RoC element */
+ 	kfree(roc_elem);
+-	rwnx_hw->roc_elem = NULL;
+ 
+ #endif /* CONFIG_RWNX_FULLMAC */
+ 	return 0;
+@@ -293,7 +304,7 @@
+ 	// Get the survey
+ 	struct rwnx_survey_info *rwnx_survey;
+ 
+-	if (idx >  ARRAY_SIZE(rwnx_hw->survey))
++	if (idx < 0 || idx >= ARRAY_SIZE(rwnx_hw->survey))
+ 		return 0;
+ 
+ 	rwnx_survey = &rwnx_hw->survey[idx];
+@@ -531,18 +542,14 @@
+ 		return 1;
+ 	}
+ 
+-	netdev_dbg(rwnx_hw->vif_table[sta->vif_idx]->ndev,
+-			   "Sta %d, change PS mode to %s", sta->sta_idx,
+-			   ind->ps_state ? "ON" : "OFF");
+-
+ 	if (sta->valid) {
+ 		rwnx_ps_bh_enable(rwnx_hw, sta, ind->ps_state);
+ 	} else if (rwnx_hw->adding_sta) {
+ 		sta->ps.active = ind->ps_state ? true : false;
+ 	} else {
+-		if (rwnx_hw->vif_table[sta->vif_idx] && rwnx_hw->vif_table[sta->vif_idx]->ndev)
+-			netdev_err(rwnx_hw->vif_table[sta->vif_idx]->ndev,
+-				   "Ignore PS mode change on invalid sta\n");
++		/* sta->vif_idx of an entry that is not valid means nothing */
++		wiphy_dbg(rwnx_hw->wiphy, "Ignore PS mode change on invalid sta %d\n",
++			  ind->sta_idx);
+ 	}
+ 
+ 	return 0;
+@@ -554,12 +561,18 @@
+ 										  struct ipc_e2a_msg *msg)
+ {
+ 	struct mm_traffic_req_ind *ind = (struct mm_traffic_req_ind *)msg->param;
+-	struct rwnx_sta *sta = &rwnx_hw->sta_table[ind->sta_idx];
++	struct rwnx_sta *sta;
+ 
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
+-	netdev_dbg(rwnx_hw->vif_table[sta->vif_idx]->ndev,
+-			   "Sta %d, asked for %d pkt", sta->sta_idx, ind->pkt_cnt);
++	if (ind->sta_idx >= (NX_REMOTE_STA_MAX + NX_VIRT_DEV_MAX)) {
++		wiphy_err(rwnx_hw->wiphy, "Invalid sta index reported by fw %d\n",
++				  ind->sta_idx);
++		return 1;
++	}
++	sta = &rwnx_hw->sta_table[ind->sta_idx];
++	if (!sta->valid)
++		return 0;
+ 
+ 	rwnx_ps_bh_traffic_req(rwnx_hw, sta, ind->pkt_cnt,
+ 						   ind->uapsd ? UAPSD_ID : LEGACY_PS_ID);
+@@ -622,6 +635,7 @@
+ 	rwnx_hw->scan_request = NULL;
+ 	scanning = 0;
+ 	spin_unlock_bh(&rwnx_hw->cb_lock);
++	cancel_delayed_work(&rwnx_hw->scan_wd_work);
+ 
+ #ifdef CONFIG_WS
+ 	rwnx_pm_relax_pc(rwnx_hw);
+@@ -798,7 +812,7 @@
+ 		memcpy(sta->ac_param, ind->ac_param, sizeof(sta->ac_param));
+ 		rwnx_txq_sta_init(rwnx_hw, sta, txq_status);
+ 		rwnx_txq_tdls_vif_init(rwnx_vif);
+-#ifdef CONFIG_DEBUG_FS
++#ifdef CONFIG_RWNX_DEBUGFS
+ 		rwnx_dbgfs_register_rc_stat(rwnx_hw, sta);
+ #endif
+ 		rwnx_mu_group_sta_init(sta, NULL);
+@@ -967,7 +981,7 @@
+ 		return 0;
+ 	}
+ 
+-#ifdef CONFIG_DEBUG_FS
++#ifdef CONFIG_RWNX_DEBUGFS
+ 	rwnx_dbgfs_unregister_rc_stat(rwnx_hw, rwnx_vif->sta.ap);
+ #endif
+ 
+@@ -1063,9 +1077,8 @@
+ 
+ 	params.action = NL80211_EXTERNAL_AUTH_START;
+ 	memcpy(params.bssid, ind->bssid.array, ETH_ALEN);
+-	params.ssid.ssid_len = ind->ssid.length;
+-	memcpy(params.ssid.ssid, ind->ssid.array,
+-		   min_t(size_t, ind->ssid.length, sizeof(params.ssid.ssid)));
++	params.ssid.ssid_len = min_t(size_t, ind->ssid.length, sizeof(params.ssid.ssid));
++	memcpy(params.ssid.ssid, ind->ssid.array, params.ssid.ssid_len);
+ 	params.key_mgmt_suite = ind->akm;
+ 
+ 	if (!rwnx_vif->up ||
+@@ -1151,7 +1164,7 @@
+ 				}
+ 
+ 				rwnx_txq_sta_init(rwnx_hw, rwnx_sta, txq_status);
+-#ifdef CONFIG_DEBUG_FS
++#ifdef CONFIG_RWNX_DEBUGFS
+ 				rwnx_dbgfs_register_rc_stat(rwnx_hw, rwnx_sta);
+ #endif
+ #ifdef CONFIG_RWNX_BFMER
+@@ -1174,7 +1187,7 @@
+ 				list_del_init(&rwnx_sta->list);
+ 
+ 				rwnx_txq_sta_deinit(rwnx_hw, rwnx_sta);
+-#ifdef CONFIG_DEBUG_FS
++#ifdef CONFIG_RWNX_DEBUGFS
+ 				rwnx_dbgfs_unregister_rc_stat(rwnx_hw, rwnx_sta);
+ #endif
+ 			} else {
+@@ -1192,7 +1205,7 @@
+ 			list_del_init(&rwnx_sta->list);
+ 
+ 			rwnx_txq_sta_deinit(rwnx_hw, rwnx_sta);
+-#ifdef CONFIG_DEBUG_FS
++#ifdef CONFIG_RWNX_DEBUGFS
+ 			rwnx_dbgfs_unregister_rc_stat(rwnx_hw, rwnx_sta);
+ #endif
+ 		} else {
