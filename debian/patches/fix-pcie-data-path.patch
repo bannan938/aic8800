@@ -1,0 +1,475 @@
+Description: pcie: fix memory-safety bugs in the RX/TX data path
+ - A-MSDU de-aggregation: validate sub-frame lengths against the buffer,
+   use GFP_ATOMIC in tasklet context and check the allocation.
+ - Defragmentation: fix a use-after-free in the timeout callback, bound
+   every fragment copy by the tailroom, allocate with GFP_ATOMIC, arm the
+   timer before the entry becomes visible and fix timer ownership on the
+   last fragment.
+ - Reorder buffer: reject TIDs >= 8 instead of indexing out of bounds.
+ - TX confirm: tolerate a NULL skb, record the confirm slot before the
+   descriptor is handed to the device and ignore host_id 0.
+ - RX interrupt path: skip slots without an skb, reset mpdu_cnt in the
+   oversize branch, check the replacement allocation, drop a redundant
+   2 KiB dma_sync per frame.
+ - Unmap RX buffers with DMA_FROM_DEVICE (was mapped/unmapped with
+   different directions) and unmap the host descriptor when a queued skb
+   is dropped.
+ - TCP ACK filter: allocate with GFP_ATOMIC and check the result; never
+   suppress segments carrying FIN, SYN or RST.
+ - Remove unconditional printk()s from the per-packet paths, rate-limit
+   the remaining error messages.
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.c
+@@ -1880,6 +1880,10 @@
+ 	struct recv_msdu *prframe;
+ 	int ret;
+ 
++	/* preorder_ctrl[] has 8 entries, the QoS TID field can carry 0-15 */
++	if (tid >= 8)
++		return 0;
++
+ 	if ((rwnx_vif->wdev.iftype == NL80211_IFTYPE_STATION) || (rwnx_vif->wdev.iftype == NL80211_IFTYPE_P2P_CLIENT))
+ 		mac = eh->h_dest;
+ 	else if ((rwnx_vif->wdev.iftype == NL80211_IFTYPE_AP) || (rwnx_vif->wdev.iftype == NL80211_IFTYPE_P2P_GO))
+@@ -2215,7 +2219,8 @@
+ 	pframe->forward = forward;
+ 	preorder_ctrl = pframe->preorder_ctrl;
+ 
+-	if (ntohs(eh->h_proto) == ETH_P_PAE)
++	/* TID 8-15 has no reorder state (preorder_ctrl[8]): deliver directly */
++	if (ntohs(eh->h_proto) == ETH_P_PAE || tid >= 8)
+ 		return reord_single_frame_ind(rx_priv, pframe);
+ 
+ 	if ((rwnx_vif->wdev.iftype == NL80211_IFTYPE_STATION) || (rwnx_vif->wdev.iftype == NL80211_IFTYPE_P2P_CLIENT))
+@@ -2410,12 +2415,13 @@
+ #endif
+ #endif
+ 
+-	printk("%s:%p\r\n", __func__, defrag_ctrl);
+-	spin_lock_bh(&defrag_ctrl->rwnx_hw->defrag_lock);
++	struct rwnx_hw *rwnx_hw = defrag_ctrl->rwnx_hw;
++
++	spin_lock_bh(&rwnx_hw->defrag_lock);
+ 	list_del_init(&defrag_ctrl->list);
+ 	dev_kfree_skb(defrag_ctrl->skb);
+ 	kfree(defrag_ctrl);
+-	spin_unlock_bh(&defrag_ctrl->rwnx_hw->defrag_lock);
++	spin_unlock_bh(&rwnx_hw->defrag_lock);
+ }
+ 
+ extern void rwnx_data_dump(char* tag, void* data, unsigned long len);
+@@ -2721,7 +2727,7 @@
+                   if (skb->data[pull_len - 8] == 0xAA &&
+                         skb->data[pull_len - 7] == 0xAA && 
+                         skb->data[pull_len - 2] > 0x06){
+-                        AICWFDBG(LOGERROR, "%s amsdu pkt not regular \r\n", __func__);
++                        AICWFDBG(LOGDEBUG, "%s amsdu pkt not regular \r\n", __func__);
+                         is_amsdu = 0;
+                   }else{
+ 						skb_pull(skb, pull_len-8);
+@@ -2732,17 +2738,18 @@
+ 						//printk("is_len:%d, pull:%d\n", skb->len, pull_len);
+ 						while (skb->len > 16) {
+ 							sublen = (skb->data[12]<<8)|(skb->data[13]);
+-							if (skb->len > (sublen+14))
+-								len_alligned = roundup(sublen + 14, 4);
+-							else if (skb->len == (sublen+14))
+-								len_alligned = sublen+14;
+-							else {
+-								printk("accroding to amsdu: this will not happen\n");
++							/* sublen covers LLC/SNAP(6) + ethertype(2) at least;
++							 * a malformed subframe ends the frame */
++							if (sublen < 8 || skb->len < (sublen+14))
+ 								break;
+-							}
+-							//printk("sublen = %d, %x, %x, %x, %x\r\n", sublen,skb->data[0], skb->data[1], skb->data[12], skb->data[13]);
++							len_alligned = roundup(sublen + 14, 4);
++							if (len_alligned > skb->len)
++								len_alligned = skb->len;
+ #if 1
+-							sub_skb = __dev_alloc_skb(sublen - 6 + 12, GFP_KERNEL);
++							/* rx tasklet context: must not sleep */
++							sub_skb = __dev_alloc_skb(sublen - 6 + 12, GFP_ATOMIC);
++							if (!sub_skb)
++								break;
+ 							skb_put(sub_skb, sublen - 6 + 12);
+ 							memcpy(sub_skb->data, skb->data, MAC_ADDR_LEN);
+ 							memcpy(&sub_skb->data[6], &skb->data[6], MAC_ADDR_LEN);
+@@ -2770,7 +2777,7 @@
+ 				sta_idx = hw_rxhdr->flags_dst_idx;
+ 
+ 			if (!hw_rxhdr->flags_need_reord && ((frame_ctrl & MAC_FCTRL_MOREFRAG) || frag_num)) {
+-				printk("rxfrag:%d,%d,%d,sn=%d,%d\r\n", (frame_ctrl & MAC_FCTRL_MOREFRAG), frag_num, skb->len, seq_num,pull_len);
++				AICWFDBG(LOGDEBUG, "rxfrag:%d,%d,%d,sn=%d,%d\r\n", (frame_ctrl & MAC_FCTRL_MOREFRAG), frag_num, skb->len, seq_num,pull_len);
+ 				if (frame_ctrl & MAC_FCTRL_MOREFRAG) {
+ 					spin_lock_bh(&rwnx_hw->defrag_lock);
+ 					if (!list_empty(&rwnx_hw->defrag_list)) {
+@@ -2787,7 +2794,13 @@
+ 					if (defrag_info) {
+ 						is_frag = 1;
+ 						if (defrag_info->next_fn != frag_num) {
+-							printk("discard:%d:%d\n", defrag_info->next_fn, frag_num);
++							AICWFDBG(LOGDEBUG, "discard:%d:%d\n", defrag_info->next_fn, frag_num);
++							dev_kfree_skb(skb);
++							spin_unlock_bh(&rwnx_hw->defrag_lock);
++							return 0;
++						}
++						if ((int)skb->len <= (int)(pull_len-8) ||
++						    skb->len-(pull_len-8) > skb_tailroom(defrag_info->skb)) {
+ 							dev_kfree_skb(skb);
+ 							spin_unlock_bh(&rwnx_hw->defrag_lock);
+ 							return 0;
+@@ -2803,14 +2816,14 @@
+ 						spin_unlock_bh(&rwnx_hw->defrag_lock);
+ 						return 0;
+ 					} else {
+-						defrag_info = kzalloc(sizeof(struct defrag_ctrl_info), GFP_KERNEL);
++						defrag_info = kzalloc(sizeof(struct defrag_ctrl_info), GFP_ATOMIC);
+ 						if (defrag_info == NULL) {
+ 							printk("no defrag_ctrl_info\r\n");
+ 							dev_kfree_skb(skb);
+ 							spin_unlock_bh(&rwnx_hw->defrag_lock);
+ 							return 0;
+ 						}
+-						defrag_info->skb = __dev_alloc_skb(2000, GFP_KERNEL);
++						defrag_info->skb = __dev_alloc_skb(2000, GFP_ATOMIC);
+ 						if (defrag_info->skb == NULL) {
+ 							printk("no fragment skb\r\n");
+ 							dev_kfree_skb(skb);
+@@ -2829,13 +2842,19 @@
+ 						defrag_info->tid = tid;
+ 						defrag_info->sta_idx = sta_idx;
+ 
++						if (skb->len > skb_tailroom(defrag_info->skb)) {
++							dev_kfree_skb(skb);
++							dev_kfree_skb(defrag_info->skb);
++							kfree(defrag_info);
++							spin_unlock_bh(&rwnx_hw->defrag_lock);
++							return 0;
++						}
+ 						skb_put(defrag_info->skb, skb->len);
+ 						memcpy(defrag_info->skb->data, skb->data, skb->len);
+ 						defrag_info->frm_len = skb->len;
+ 						defrag_info->rwnx_hw = rwnx_hw;
+-						//printk("first:%p,%p,%p,%p,%p, %d,%d\r\n", defrag_info, defrag_info->skb, defrag_info->skb->head, defrag_info->skb->tail, defrag_info->skb->end, defrag_info->frm_len, skb->len);
+-						list_add_tail(&defrag_info->list, &rwnx_hw->defrag_list);
+-						spin_unlock_bh(&rwnx_hw->defrag_lock);
++						/* arm the timer before the entry becomes visible: whoever
++						 * later wins timer_delete() owns the entry */
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 15, 0)
+ 						init_timer(&defrag_info->defrag_timer);
+ 						defrag_info->defrag_timer.data = (unsigned long)defrag_info;
+@@ -2843,7 +2862,9 @@
+ #else
+ 						timer_setup(&defrag_info->defrag_timer, defrag_timeout_cb, 0);
+ #endif
++						list_add_tail(&defrag_info->list, &rwnx_hw->defrag_list);
+ 						ret = mod_timer(&defrag_info->defrag_timer, jiffies + msecs_to_jiffies(DEFRAG_MAX_WAIT));
++						spin_unlock_bh(&rwnx_hw->defrag_lock);
+ 						dev_kfree_skb(skb);
+ 						return 0;
+ 					}
+@@ -2863,7 +2884,13 @@
+ 							spin_unlock_bh(&rwnx_hw->defrag_lock);
+ 						else {
+ 							if (defrag_info->next_fn != frag_num) {
+-								printk("discard:%d:%d\n", defrag_info->next_fn, frag_num);
++								AICWFDBG(LOGDEBUG, "discard:%d:%d\n", defrag_info->next_fn, frag_num);
++								dev_kfree_skb(skb);
++								spin_unlock_bh(&rwnx_hw->defrag_lock);
++								return 0;
++							}
++							if ((int)skb->len <= (int)(pull_len-8) ||
++							    skb->len - (pull_len-8) > skb_tailroom(defrag_info->skb)) {
+ 								dev_kfree_skb(skb);
+ 								spin_unlock_bh(&rwnx_hw->defrag_lock);
+ 								return 0;
+@@ -2885,15 +2912,19 @@
+ 							}
+ 							dev_kfree_skb(skb);
+ 
+-							skb_tmp = defrag_info->skb;
+-							list_del_init(&defrag_info->list);
+-							if (timer_pending(&defrag_info->defrag_timer)) {
++							/* If the timeout already fired, its callback is waiting
++							 * for defrag_lock and will free the entry: leave it. */
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+-								ret = timer_delete(&defrag_info->defrag_timer);
++							ret = timer_delete(&defrag_info->defrag_timer);
+ #else
+-								ret = del_timer(&defrag_info->defrag_timer);
++							ret = del_timer(&defrag_info->defrag_timer);
+ #endif
++							if (!ret) {
++								spin_unlock_bh(&rwnx_hw->defrag_lock);
++								return 0;
+ 							}
++							skb_tmp = defrag_info->skb;
++							list_del_init(&defrag_info->list);
+ 							kfree(defrag_info);
+ 							spin_unlock_bh(&rwnx_hw->defrag_lock);
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_irqs.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_irqs.c
+@@ -122,17 +122,22 @@
+                     uint32_t used_idx = msg->param[1];
+                     uint64_t host_id = rwnx_hw->ipc_env->tx_host_id[0][used_idx % PCIE_TXDESC_CNT];
+                     struct sk_buff *skb = (struct sk_buff *)(uint64_t)host_id;
+-                    struct rwnx_txhdr *txhdr = (struct rwnx_txhdr *)skb->data;
+-                    uint16_t idx = txhdr->sw_hdr->idx;
+ 
+-                    printk("cfm idx=%d\n", idx);
+-                    if((struct rwnx_sw_txhdr *)rwnx_hw->ipc_env->txcfm[idx] != NULL) {
+-                        printk("not txc\n");
+-                        txhdr->sw_hdr->cfmd = 1;
+-                        aicwf_pcie_host_tx_cfm_handler(rwnx_hw->ipc_env, msg->param, 0);
++                    if (!skb) {
++                        /* duplicate/late confirm for a slot already released */
++                        pr_warn_ratelimited("aic8800: tx cfm for empty slot %u\n", used_idx);
++                    } else {
++                        struct rwnx_txhdr *txhdr = (struct rwnx_txhdr *)skb->data;
++                        uint16_t idx = txhdr->sw_hdr->idx;
++
++                        AICWFDBG(LOGDEBUG, "cfm idx=%d\n", idx);
++                        if((struct rwnx_sw_txhdr *)rwnx_hw->ipc_env->txcfm[idx] != NULL) {
++                            txhdr->sw_hdr->cfmd = 1;
++                            aicwf_pcie_host_tx_cfm_handler(rwnx_hw->ipc_env, msg->param, 0);
++                        }
++                        else
++                            aicwf_pcie_host_tx_cfm_handler(rwnx_hw->ipc_env, msg->param, 1);
+                     }
+-                    else
+-                        aicwf_pcie_host_tx_cfm_handler(rwnx_hw->ipc_env, msg->param, 1);
+                 }
+ 
+                 /* Reset the msg buffer and re-use it */
+@@ -198,8 +203,17 @@
+                 wmb();
+ 
+                 //dma_sync_single_for_cpu(&rwnx_hw->pcidev->pci_dev->dev, ipc_buf->dma_addr, 64+1554, DMA_FROM_DEVICE);
+-				dma_sync_single_for_cpu(&rwnx_hw->pcidev->pci_dev->dev, ipc_buf->dma_addr, 2048, DMA_FROM_DEVICE);
++				/* no dma_sync here: the unmap below syncs the buffer anyway */
+ 				skb = (struct sk_buff *)ipc_buf->addr;
++				if (unlikely(!skb)) {
++					/* slot was never refilled (allocation failure) */
++					data_cnt++;
++					if(data_cnt == IPC_RXBUF_CNT)
++						data_cnt = 0;
++					rwnx_ipc_rxbuf_alloc(rwnx_hw);
++					rxbuf = &rwnx_hw->ipc_env->shared->host_rxbuf[data_cnt];
++					continue;
++				}
+ 
+                 //printk("rx data:cnt=%d, skb=%p, dma=%lx, data0,1=%x, %x, idx=%d\n", data_cnt, ipc_buf->addr, ipc_buf->dma_addr, skb->data[0], skb->data[1], hostid-1 );
+                 //rwnx_data_dump("rx data", skb->data + 60, 64);
+@@ -226,7 +240,6 @@
+ 				if(mpdu_len > 2048 && mpdu_cnt == 0){
+ 					hw_rxhdr = (struct hw_rxhdr *)skb->data;
+ 
+-					printk("rx len > 2048: %d,%d\n", mpdu_len, hw_rxhdr->hwvect.reserved);
+ 					offset = 0;
+ 					mpdu_cnt = hw_rxhdr->hwvect.reserved;
+ 					if(mpdu_cnt > 1) {
+@@ -242,7 +255,7 @@
+ 						offset += copy_len;
+ 						dev_kfree_skb(skb);
+ 					}else {
+-						printk("2048mpdu \n");
++						mpdu_cnt = 0;
+ 						skb_put(skb, 2048);
+ 						rwnx_rxdataind_aicwf(rwnx_hw, skb, (void *)rwnx_hw->pcidev->rx_priv);
+ 					}
+@@ -254,9 +267,11 @@
+ 					mpdu_cnt--;
+ 					offset += copy_len;
+ 					dev_kfree_skb(skb);
+-					printk("mpdu_len %d mpdu_cnt %d \n",mpdu_len,mpdu_cnt);
+ 					if(mpdu_cnt == 0){
+-						rwnx_rxdataind_aicwf(rwnx_hw, skb_new, (void *)rwnx_hw->pcidev->rx_priv);
++						/* skb_new is NULL if the big allocation failed */
++						if (skb_new)
++							rwnx_rxdataind_aicwf(rwnx_hw, skb_new, (void *)rwnx_hw->pcidev->rx_priv);
++						skb_new = NULL;
+ 					}
+ 				}else{
+ 					skb_put(skb, mpdu_len);
+@@ -276,7 +291,7 @@
+             }
+             for(;atomic_read(&rwnx_hw->rxbuf_cnt) < rwnx_hw->ipc_env->rxbuf_nb;){
+                 if(rwnx_ipc_rxbuf_alloc(rwnx_hw)){
+-                    printk("rxbuf alloc fail,now rxbuf_cnt = %d \n",atomic_read(&rwnx_hw->rxbuf_cnt));
++                    pr_warn_ratelimited("aic8800: rxbuf alloc fail, rxbuf_cnt = %d\n",atomic_read(&rwnx_hw->rxbuf_cnt));
+                     if(atomic_read(&rwnx_hw->rxbuf_cnt) < 254)
+                         complete(&rwnx_hw->pcidev->bus_if->busrx_trgg);
+                     break;
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/pcie_host.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/pcie_host.c
+@@ -172,13 +172,14 @@
+     dst->api.host.packet_len = sw_txhdr->ipc_desc.size;
+ 	dst->packet_dma_addr = sw_txhdr->ipc_desc.dma_addr;
+ 
++	rwnx_hw->ipc_env->txcfm[dma_idx] = (struct rwnx_ipc_buf *)sw_txhdr;
++
+ 	wmb();
+ 
+ 	dst->ready = ipc_hostdesc_buf->dma_addr;
+ 
+ 	wmb();
+ 
+-	rwnx_hw->ipc_env->txcfm[dma_idx] = (struct rwnx_ipc_buf *)sw_txhdr;
+ 	//printk("push:%d, %x, %d , %x ,offset=%lx\n", dma_idx, ipc_hostdesc_buf->dma_addr, sw_txhdr->ipc_desc.size, dst->ready,  (unsigned long)dst - (unsigned long)rwnx_hw->ipc_env->shared);
+ 	//printk("push:%d, sw_txhdr=%p, skb=%p\n", dma_idx, sw_txhdr, sw_txhdr->skb);
+     //dst->api.host.packet_addr[0]= sw_txhdr->ipc_desc.dma_addr;
+@@ -255,21 +256,19 @@
+ 
+         // Reset the host id in the array
+         env->tx_host_id[queue_idx][used_idx % PCIE_TXDESC_CNT] = 0;
+-		printk("pcie cfm: data：%x, used_idx=%d, skb=%p\n", data[0], used_idx, (struct sk_buff *)(uint64_t)host_id);
+ 		#if 1
+         // call the external function to indicate that a TX packet is freed
+         if (host_id == 0)
+         {
+             // No more confirmations, so put back the used index at its initial value
+             env->txdesc_used_idx[queue_idx] = used_idx;
+-            printk("pcie ERROR:No more confirmations\r\n");
+-            //break;
++            pr_warn_ratelimited("aic8800: tx cfm without host id\n");
++            return;
+         }
+         // set the cfm status
+         skb = (struct sk_buff *)(uint64_t)host_id;
+         txhdr = (struct rwnx_txhdr *)skb->data;
+         txhdr->hw_hdr.cfm.status = (union rwnx_hw_txstatus)data[0];
+-        printk("pcie host_tx_cfm_handler:used_idx=%d, 0x%p, status=%x\r\n",used_idx, skb, txhdr->hw_hdr.cfm.status.value);
+         //if (env->cb.send_data_cfm(env->pthis, host_id) != 0)
+         if (rwnx_txdatacfm(env->pthis, (void *)host_id, free) != 0)
+         {
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.c
+@@ -689,11 +689,6 @@
+ 		sw_txhdr->need_cfm = 1;
+ 		sw_txhdr->desc.api.host.hostid = ((1<<31) | rwnx_hw->ipc_env->txdesc_free_idx[0]);
+ 		aicwf_pcie_host_txdesc_push(rwnx_hw->ipc_env, 0, (long)skb);
+-		if((sw_txhdr->desc.api.host.flags & TXU_CNTRL_MGMT))
+-			printk("need cfm mgmt:%x,user_idx=%d, skb=%p , headroom = %d \n", *(skb->data+sw_txhdr->headroom), rwnx_hw->ipc_env->txdesc_free_idx[0], skb,sw_txhdr->headroom);
+-		else
+-			printk("need cfm ethertype:%8x,user_idx=%d, %x, skb=%p , headroom = %d \n", sw_txhdr->desc.api.host.ethertype, rwnx_hw->ipc_env->txdesc_free_idx[0], *(skb->data+sw_txhdr->headroom), skb,sw_txhdr->headroom);
+-		printk("skb-> data[0] = %x , data[1] = %x \n",skb->data[0],skb->data[1]);
+ 	} else {
+ 		sw_txhdr->need_cfm = 0;
+ 		if (sw_txhdr->raw_frame) {
+@@ -1288,7 +1283,7 @@
+ 	kfree(msg);
+ 
+ 	if (g_rwnx_plat->pcidev->rwnx_hw->pci_suspending == 1) {
+-		printk("%s rwnx_pci is pci_suspending\n", __func__);
++		pr_debug_ratelimited("%s rwnx_pci is pci_suspending\n", __func__);
+ 		consume_skb(skb);
+ 		return 0;
+ 	}
+@@ -1505,7 +1500,7 @@
+ #endif
+ 
+ 	if (g_rwnx_plat->pcidev->rwnx_hw->pci_suspending == 1) {
+-		printk("rwnx_pci is pci_suspending\n");
++		pr_debug_ratelimited("rwnx_pci is pci_suspending\n");
+ 		consume_skb(skb);
+ 		return 0;
+ 	}
+@@ -1537,8 +1532,8 @@
+ 		goto free;
+ 
+ #ifdef CONFIG_FILTER_TCP_ACK
+-	if(cpu_to_le16(skb->len) <= MAX_TCP_ACK){
+-		msgbuf=intf_tcp_alloc_msg(msgbuf);
++	if(cpu_to_le16(skb->len) <= MAX_TCP_ACK &&
++	   (msgbuf = intf_tcp_alloc_msg(msgbuf)) != NULL){
+ 		msgbuf->rwnx_vif=rwnx_vif;
+ 		msgbuf->skb=skb;
+ 		if(filter_send_tcp_ack(rwnx_hw,msgbuf,skb->data,cpu_to_le16(skb->len))){
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_tcp_ack.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_tcp_ack.c
+@@ -8,12 +8,8 @@
+ struct msg_buf *intf_tcp_alloc_msg(struct msg_buf *msg)
+ {
+ 	//printk("%s \n",__func__);
+-	int len=sizeof(struct msg_buf) ;
+-	msg = kzalloc(len , GFP_KERNEL);
+-	if(!msg)
+-		printk("%s: alloc failed \n", __func__);
+-	memset(msg,0,len);
+-	return msg;
++	/* called from ndo_start_xmit: atomic context */
++	return kzalloc(sizeof(struct msg_buf), GFP_ATOMIC);
+ }
+ 						
+ void intf_tcp_drop_msg(struct rwnx_hw *priv,
+@@ -255,7 +251,8 @@
+ 
+ 	tcp_tot_len = ntohs(iphdr->tot_len) - ip_hdr_len;// tcp total len
+ 	ret = is_drop_tcp_ack(tcphdr, tcp_tot_len, win_scale);
+-	//printk("is drop:%d \n",ret);
++	if (ret > 0 && (temp[13] & 0x07))	/* FIN/SYN/RST must go out as-is */
++		ret = 0;
+ 
+ 	if (ret > 0) {
+ 		msg->saddr = iphdr->saddr;
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_txq.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_txq.c
+@@ -193,6 +193,10 @@
+     }
+ #endif
+     rwnx_ipc_buf_a2e_release(rwnx_hw, &sw_txhdr->ipc_data);
++#ifdef AICWF_PCIE_SUPPORT
++    dma_unmap_single(rwnx_hw->dev, sw_txhdr->ipc_hostdesc.dma_addr,
++                     sw_txhdr->ipc_hostdesc.size, DMA_TO_DEVICE);
++#endif
+ #ifdef CONFIG_CACHE_GUARD
+ 	kmem_cache_free(rwnx_hw->sw_txhdr_cache, sw_txhdr);
+ #else
+@@ -1186,8 +1190,6 @@
+ 	__skb_queue_head_init(sk_list_push);
+ 
+ 	//printk("g:%d,%d,%d\n",credits, nb_ready, txq->push_limit );
+-	if(credits < nb_ready)
+-		printk("g:%d,%d,%d\n",credits, nb_ready, txq->push_limit );
+ 	if (1) {//(credits >= nb_ready) {
+ 		skb_queue_splice_init(&txq->sk_list, sk_list_push);
+ #ifdef CONFIG_MAC80211_TXQ
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_utils.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_utils.c
+@@ -334,7 +334,7 @@
+     if (!buf->addr)
+         return;
+ 
+-    dma_unmap_single(rwnx_hw->dev, buf->dma_addr, buf->size, DMA_TO_DEVICE);
++    dma_unmap_single(rwnx_hw->dev, buf->dma_addr, buf->size, DMA_FROM_DEVICE);
+     dev_kfree_skb((struct sk_buff *)buf->addr);
+     buf->addr = NULL;
+ }
+@@ -433,13 +433,11 @@
+ 
+     idx = rwnx_hw->rxbuf_idx;
+     while (rwnx_hw->rxbufs[idx].addr && (nb < RWNX_RXBUFF_MAX)) {
+-        printk("w %d %p\n", idx, rwnx_hw->rxbufs[idx].addr);
+         idx = ( idx + 1 ) % RWNX_RXBUFF_MAX;
+         nb++;
+     }
+     if (nb == RWNX_RXBUFF_MAX) {
+-        dev_err(rwnx_hw->dev, "No more free space for rxbuff");
+-        printk("No more free space for rxbuff %d %d %d\n", rwnx_hw->rxbuf_idx, atomic_read(&rwnx_hw->rxbuf_cnt), rwnx_hw->ipc_env->rxbuf_idx);
++        pr_warn_ratelimited("aic8800: no more free space for rxbuff %d %d %d\n", rwnx_hw->rxbuf_idx, atomic_read(&rwnx_hw->rxbuf_cnt), rwnx_hw->ipc_env->rxbuf_idx);
+         spin_unlock_bh(&rwnx_hw->rxbuf_lock);
+         return -ENOMEM;
+     }
+@@ -449,7 +447,7 @@
+     //printk("alloc %d\n", idx);
+     err = rwnx_ipc_rxskb_alloc(rwnx_hw, buf, rwnx_hw->ipc_env->rxbuf_sz);
+     if (err){
+-        printk("ipc_rxskb_alloc fail %d %d %d %d\n", rwnx_hw->rxbuf_idx, atomic_read(&rwnx_hw->rxbuf_cnt), rwnx_hw->ipc_env->rxbuf_idx, err);
++        pr_warn_ratelimited("aic8800: ipc_rxskb_alloc fail %d %d %d %d\n", rwnx_hw->rxbuf_idx, atomic_read(&rwnx_hw->rxbuf_cnt), rwnx_hw->ipc_env->rxbuf_idx, err);
+         spin_unlock_bh(&rwnx_hw->rxbuf_lock);
+         return err;
+     }
