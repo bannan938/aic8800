@@ -1,0 +1,33 @@
+Description: aic_btusb: bind to the Bluetooth side of AIC8800D80 PCIe cards
+ Once the PCIe Wi-Fi driver has uploaded the combined firmware, the Bluetooth
+ controller shows up as USB a69c:8d85. Add that ID to the device table and
+ treat it as an AIC8800D80 when the chip type is matched.
+Forwarded: no
+---
+--- a/src/USB/driver_fw/drivers/aic_btusb/aic_btusb.c
++++ b/src/USB/driver_fw/drivers/aic_btusb/aic_btusb.c
+@@ -61,6 +61,7 @@
+ #define USB_PRODUCT_ID_AIC8801				0x8801
+ #define USB_PRODUCT_ID_AIC8800DC			0x88dc
+ #define USB_PRODUCT_ID_AIC8800D80			0x8d81
++#define USB_PRODUCT_ID_AIC8800D80_PCIE		0x8d85	/* BT side of PCIe combo card after fw load */
+ #define USB_PRODUCT_ID_AIC8800D80X2			0x8d91
+ #define USB_PRODUCT_ID_AIC8800D80X2P		0x8da1
+ #define USB_PRODUCT_ID_AIC8800D80N			0x8d45
+@@ -3712,6 +3713,7 @@
+     #endif
+     {USB_DEVICE_AND_INTERFACE_INFO(USB_VENDOR_ID_AIC, USB_PRODUCT_ID_AIC8801, 0xe0, 0x01,0x01)},
+     {USB_DEVICE_AND_INTERFACE_INFO(USB_VENDOR_ID_AIC, USB_PRODUCT_ID_AIC8800D80, 0xe0, 0x01,0x01)},
++    {USB_DEVICE_AND_INTERFACE_INFO(USB_VENDOR_ID_AIC, USB_PRODUCT_ID_AIC8800D80_PCIE, 0xe0, 0x01,0x01)},
+     {USB_DEVICE_AND_INTERFACE_INFO(USB_VENDOR_ID_AIC, USB_PRODUCT_ID_AIC8800DC, 0xe0, 0x01,0x01)},
+     {USB_DEVICE_AND_INTERFACE_INFO(USB_VENDOR_ID_AIC_V2, USB_PRODUCT_ID_AIC8800D80X2, 0xe0, 0x01,0x01)},
+     {USB_DEVICE_AND_INTERFACE_INFO(USB_VENDOR_ID_AIC_V2, USB_PRODUCT_ID_AIC8800D80X2P, 0xe0, 0x01,0x01)},
+@@ -4997,7 +4999,7 @@
+ 		g_chipid = PRODUCT_ID_AIC8800DC;
+ 		printk("%s USE AIC8800DC\r\n", __func__);
+ 		return 0;
+-	}else if(pid == USB_PRODUCT_ID_AIC8800D80){
++	}else if(pid == USB_PRODUCT_ID_AIC8800D80 || pid == USB_PRODUCT_ID_AIC8800D80_PCIE){
+ 		g_chipid = PRODUCT_ID_AIC8800D80;
+ 		printk("%s USE AIC8800D80\r\n", __func__);
+ 		return 0;
