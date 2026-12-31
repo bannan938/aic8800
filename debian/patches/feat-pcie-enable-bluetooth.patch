@@ -1,0 +1,20 @@
+Description: pcie: enable the Bluetooth half of AIC8800D80 PCIe combo cards
+ The PCIe driver already contains the code that uploads the Bluetooth patch
+ files and the combined Wi-Fi/Bluetooth firmware (fmacfwbt_8800D80_pcie.bin),
+ but it is compiled out with CONFIG_USB_BT = n. With that setting the
+ Bluetooth controller, which sits on the card's internal USB lines, stays in
+ its ROM boot loader (USB a69c:8d84) forever. Enable the option so that the
+ controller boots and re-enumerates as a regular HCI device (USB a69c:8d85).
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/Makefile
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/Makefile
+@@ -85,7 +85,7 @@
+ CONFIG_RADAR_OR_IR_DETECT =n
+ CONFIG_DOWNLOAD_FW =y
+ CONFIG_RFTEST=y
+-CONFIG_USB_BT = n
++CONFIG_USB_BT = y
+ CONFIG_WS = n
+ CONFIG_USE_5G = y
+ CONFIG_SDIO_PWRCTRL ?= n
