@@ -1,0 +1,312 @@
+Description: aic_btusb: probe error paths, reset-resume, sleeping delays
+ - probe(): fail (instead of returning 0 without an hci device) when the
+   firmware info cannot be set up, free it on every later error, release
+   the isochronous interface when hci_register_dev() fails, and refuse
+   devices the chip table does not know.
+ - disconnect(): free the firmware info after the hci device is closed.
+ - reset_resume: after restarting the traffic, report a hardware error so
+   that the HCI core re-initialises a controller that lost power.
+ - msleep() instead of mdelay() in the open/close/flush/suspend/resume and
+   work paths.
+ - enable_wbs module parameter: advertise wideband speech. Off by default,
+   not verified on this controller.
+ - Explain the Android-only module namespace import.
+Forwarded: no
+---
+--- a/src/USB/driver_fw/drivers/aic_btusb/aic_btusb.c
++++ b/src/USB/driver_fw/drivers/aic_btusb/aic_btusb.c
+@@ -3672,32 +3672,18 @@
+ }
+ 
+ 
+-static void firmware_info_destroy(struct usb_interface *intf)
++/* Takes the data pointer, not the interface: the interface data is not set
++ * yet on the probe error paths and already cleared in disconnect(). */
++static void btusb_free_fw_info(struct btusb_data *data)
+ {
+-    firmware_info *fw_info;
+-    struct usb_device *udev;
+-    struct btusb_data *data;
+-
+-    udev = interface_to_usbdev(intf);
+-    data = usb_get_intfdata(intf);
++    firmware_info *fw_info = data->fw_info;
+ 
+-    fw_info = data->fw_info;
++    data->fw_info = NULL;
+     if (!fw_info)
+         return;
+-
+-#if BTUSB_RPM
+-    usb_disable_autosuspend(udev);
+-#endif
+-
+-    /*
+-     * In order to reclaim fw data mem, we free fw_data immediately
+-     * after download patch finished instead of here.
+-     */
+     kfree(fw_info->rcv_pkt);
+     kfree(fw_info->send_pkt);
+     kfree(fw_info);
+-
+-
+ }
+ 
+ static struct usb_driver btusb_driver;
+@@ -4438,7 +4424,7 @@
+ 
+     err = btusb_submit_bulk_urb(hdev, GFP_KERNEL);
+     if (err < 0) {
+-        mdelay(URB_CANCELING_DELAY_MS);
++        msleep(URB_CANCELING_DELAY_MS);
+         usb_kill_anchored_urbs(&data->intr_anchor);
+         goto failed;
+     }
+@@ -4461,7 +4447,7 @@
+ 
+ static void btusb_stop_traffic(struct btusb_data *data)
+ {
+-    mdelay(URB_CANCELING_DELAY_MS);
++    msleep(URB_CANCELING_DELAY_MS);
+     usb_kill_anchored_urbs(&data->intr_anchor);
+     usb_kill_anchored_urbs(&data->bulk_anchor);
+     usb_kill_anchored_urbs(&data->isoc_anchor);
+@@ -4515,7 +4501,7 @@
+     usb_autopm_put_interface(data->intf);
+ 
+ failed:
+-    mdelay(URB_CANCELING_DELAY_MS);
++    msleep(URB_CANCELING_DELAY_MS);
+     usb_scuttle_anchored_urbs(&data->deferred);
+     #ifdef CONFIG_BT_WAKEUP_IN_PM
+     {
+@@ -4531,7 +4517,7 @@
+ 
+     AICBT_DBG("%s", __func__);
+ 
+-    mdelay(URB_CANCELING_DELAY_MS);
++    msleep(URB_CANCELING_DELAY_MS);
+     usb_kill_anchored_urbs(&data->tx_anchor);
+ 
+     return 0;
+@@ -4776,7 +4762,7 @@
+             err = usb_autopm_get_interface(data->isoc ? data->isoc : data->intf);
+             if (err < 0) {
+                 clear_bit(BTUSB_ISOC_RUNNING, &data->flags);
+-                mdelay(URB_CANCELING_DELAY_MS);
++                msleep(URB_CANCELING_DELAY_MS);
+                 usb_kill_anchored_urbs(&data->isoc_anchor);
+ 				printk("%s usb_kill_anchored_urbs after \r\n", __func__);
+                 return;
+@@ -4839,7 +4825,7 @@
+     } else {
+         AICBT_INFO("%s: data->sco_num :%d", __func__, data->sco_num);
+         clear_bit(BTUSB_ISOC_RUNNING, &data->flags);
+-        mdelay(URB_CANCELING_DELAY_MS);
++        msleep(URB_CANCELING_DELAY_MS);
+         usb_kill_anchored_urbs(&data->isoc_anchor);
+ 
+         set_isoc_interface(hdev, 0);
+@@ -4948,7 +4934,7 @@
+         cancel_work_sync(&data->work);
+ 
+         btusb_stop_traffic(data);
+-        mdelay(URB_CANCELING_DELAY_MS);
++        msleep(URB_CANCELING_DELAY_MS);
+         usb_kill_anchored_urbs(&data->tx_anchor);
+ 
+         set_bt_ad_filetr_en_param(fw_info);
+@@ -5005,6 +4991,8 @@
+ }
+ 
+ 
++static bool enable_wbs;
++
+ static int btusb_probe(struct usb_interface *intf, const struct usb_device_id *id)
+ {
+     struct usb_device *udev = interface_to_usbdev(intf);
+@@ -5022,7 +5010,8 @@
+             intf->cur_altsetting->desc.bInterfaceNumber,
+             id->idVendor, id->idProduct);
+ 
+-	aicwf_usb_chipmatch(id->idVendor, id->idProduct);
++	if (aicwf_usb_chipmatch(id->idVendor, id->idProduct) < 0)
++		return -ENODEV;
+ 
+     /* interface numbers are hardcoded in the spec */
+     if (intf->cur_altsetting->desc.bInterfaceNumber != 0)
+@@ -5094,9 +5083,12 @@
+     if (fw_info)
+         data->fw_info = fw_info;
+     else {
++        /* Returning 0 here would leave a bound interface without an
++         * hci device and without interface data, which disconnect()
++         * and the PM callbacks do not expect. */
+         AICBT_WARN("%s: Failed to initialize fw info", __func__);
+-        /* Skip download patch */
+-        goto end;
++        aic_free(data);
++        return -ENOMEM;
+     }
+ 
+     AICBT_INFO("%s: download begining...", __func__);
+@@ -5114,12 +5106,15 @@
+ 
+     AICBT_INFO("%s: download ending...", __func__);
+ 	if (err < 0) {
++		btusb_free_fw_info(data);
++		aic_free(data);
+ 		return err;
+ 	}
+ 
+ 
+     hdev = hci_alloc_dev();
+     if (!hdev) {
++        btusb_free_fw_info(data);
+         aic_free(data);
+         data = NULL;
+         return -ENOMEM;
+@@ -5165,16 +5160,35 @@
+         if (err < 0) {
+             hci_free_dev(hdev);
+             hdev = NULL;
++            btusb_free_fw_info(data);
+             aic_free(data);
+             data = NULL;
+             return err;
+         }
+     }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
++    /* Opt-in, see the parameter description. */
++    if (enable_wbs) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
++        hci_set_quirk(hdev, HCI_QUIRK_WIDEBAND_SPEECH_SUPPORTED);
++#else
++        set_bit(HCI_QUIRK_WIDEBAND_SPEECH_SUPPORTED, &hdev->quirks);
++#endif
++    }
++#endif
++
+     err = hci_register_dev(hdev);
+     if (err < 0) {
++        if (data->isoc) {
++            /* releasing it calls disconnect() for that interface,
++             * which must find no driver data */
++            usb_set_intfdata(data->isoc, NULL);
++            usb_driver_release_interface(&btusb_driver, data->isoc);
++        }
+         hci_free_dev(hdev);
+         hdev = NULL;
++        btusb_free_fw_info(data);
+         aic_free(data);
+         data = NULL;
+         return err;
+@@ -5208,7 +5222,6 @@
+         bt_reset = 0; /* Clear and reset it anyway */
+ #endif
+ 
+-end:
+     return 0;
+ }
+ 
+@@ -5245,7 +5258,8 @@
+     unregister_reboot_notifier(&data->reboot_notifier);
+ #endif
+ 
+-    firmware_info_destroy(intf);
++    /* fw_info is released further down: hci_unregister_dev() closes the
++     * device, and close() may still use it */
+ 
+ #if CONFIG_BLUEDROID
+     if (test_bit(HCI_RUNNING, &hdev->flags)) {
+@@ -5274,6 +5288,7 @@
+ #if (CONFIG_BLUEDROID == 0) && (HCI_VERSION_CODE >= KERNEL_VERSION(3, 18, 0))
+     btusb_free_frags(data);
+ #endif
++    btusb_free_fw_info(data);
+ 
+     if (intf == data->isoc)
+         usb_driver_release_interface(&btusb_driver, data->intf);
+@@ -5323,7 +5338,7 @@
+     cancel_work_sync(&data->work);
+ 
+     btusb_stop_traffic(data);
+-    mdelay(URB_CANCELING_DELAY_MS);
++    msleep(URB_CANCELING_DELAY_MS);
+     usb_kill_anchored_urbs(&data->tx_anchor);
+     
+ #ifdef CONFIG_BT_WAKEUP_IN_PM
+@@ -5437,7 +5452,7 @@
+     return 0;
+ 
+ failed:
+-    mdelay(URB_CANCELING_DELAY_MS);
++    msleep(URB_CANCELING_DELAY_MS);
+     usb_scuttle_anchored_urbs(&data->deferred);
+     spin_lock_irq(&data->txlock);
+     clear_bit(BTUSB_SUSPENDING, &data->flags);
+@@ -5445,7 +5460,37 @@
+ 
+     return err;
+ }
++
++#if CONFIG_RESET_RESUME
++/*
++ * The port lost power while suspended: the controller has been through a
++ * reset and has forgotten everything the HCI core configured (event masks,
++ * filters, connections). Restart our traffic, then report a hardware error
++ * so that the core closes the device and runs the whole initialisation
++ * again; resuming as if nothing happened leaves a controller that is up but
++ * does not behave.
++ */
++static int btusb_reset_resume(struct usb_interface *intf)
++{
++    struct btusb_data *data = usb_get_intfdata(intf);
++    int err;
++
++    err = btusb_resume(intf);
++    if (err)
++        return err;
++
++#if (CONFIG_BLUEDROID == 0) && (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0))
++    if (intf->cur_altsetting->desc.bInterfaceNumber == 0 && data && data->hdev &&
++        test_bit(HCI_UP, &data->hdev->flags)) {
++        AICBT_INFO("%s: controller was reset, re-initialising", __func__);
++        hci_reset_dev(data->hdev);
++    }
++#endif
++
++    return 0;
++}
+ #endif
++#endif /* CONFIG_PM */
+ 
+ static struct usb_driver btusb_driver = {
+     .name        = "aic_btusb",
+@@ -5455,7 +5500,7 @@
+     .suspend    = btusb_suspend,
+     .resume        = btusb_resume,
+ #if CONFIG_RESET_RESUME
+-    .reset_resume    = btusb_resume,
++    .reset_resume    = btusb_reset_resume,
+ #endif
+ #endif
+     .id_table    = btusb_table,
+@@ -5506,6 +5551,16 @@
+ module_param(mp_drv_mode, int, 0644);
+ MODULE_PARM_DESC(mp_drv_mode, "0: NORMAL; 1: MP MODE");
+ 
++module_param(enable_wbs, bool, 0444);
++MODULE_PARM_DESC(enable_wbs, "Advertise wideband speech (mSBC for HFP) to the Bluetooth stack. "
++                 "Off by default: not verified on this controller");
++
++/*
++ * This namespace only exists in Android GKI kernels, where the file access
++ * helpers used by the Bluedroid build are restricted to it. On mainline
++ * kernels the import refers to nothing and has no effect, so it stays for
++ * the sake of those builds.
++ */
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+ MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
+ #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
