@@ -43,3 +43,4 @@ fix-pcie-command-queue.patch
 fix-pcie-rx-tx-path-2.patch
 fix-pcie-teardown-firmware-loader.patch
 fix-pcie-cfg80211-2.patch
+fix-pcie-private-commands-2.patch

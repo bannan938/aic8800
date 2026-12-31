@@ -1,0 +1,160 @@
+Description: pcie: argument checks in private and vendor commands
+ - Check argc in the private command handlers that read their arguments
+   unconditionally (SET_RX_METER, SET_POWER, SET_VENDOR_INFO,
+   RDWR_EFUSE_HE_OFF), fix the count for SET_COB_CAL and for the
+   "all entries of a group" form of RDWR_PWRLVL, and hand handlers an empty
+   string instead of NULL for arguments that were not given.
+ - start_mkeep_alive vendor command: validate the length of every netlink
+   attribute, in particular that the packet attribute covers the claimed
+   packet length, and reject a repeated packet attribute (leak).
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aic_priv_cmd.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aic_priv_cmd.c
+@@ -420,6 +420,8 @@
+ {
+ 	s8_l freq = 0;
+ 
++	if (argc < 2)
++		return -EINVAL;
+ 	freq = (int)command_strtoul(argv[1], NULL, 10);
+ 	rwnx_send_rftest_req(rwnx_hw, SET_RX_METER, sizeof(freq), (u8_l *)&freq, NULL);
+ 	return 0;
+@@ -440,6 +442,9 @@
+ 	struct aic_pci_dev *dev = g_rwnx_plat->pcidev;
+ #endif
+ 
++	if (argc < ((dev->chip_id == PRODUCT_ID_AIC8801) ? 3 : 2))
++		return -EINVAL;
++
+ 	if (dev->chip_id == PRODUCT_ID_AIC8801) {
+ 		ana_pwr = command_strtoul(argv[1], NULL, 16);
+ 		dig_pwr = command_strtoul(argv[2], NULL, 16);
+@@ -651,6 +656,8 @@
+ #ifdef AICWF_PCIE_SUPPORT
+ 	struct aic_pci_dev *dev = g_rwnx_plat->pcidev;
+ #endif
++	if (argc < 2)
++		return -EINVAL;
+ 	vendor_info = command_strtoul(argv[1], NULL, 16);
+ 	AICWFDBG(LOGINFO, "set vendor info:%x\n", vendor_info);
+ 	rwnx_send_rftest_req(rwnx_hw, SET_VENDOR_INFO, 1, &vendor_info, &cfm);
+@@ -772,6 +779,9 @@
+ 				} else {
+ 					size = 12;
+ 				}
++				/* one value per entry of the group */
++				if (argc < 3 + size)
++					return -EINVAL;
+ 				for (idx = 0; idx < size; idx++) {
+ 					s8_l pwrlvl = (s8_l)command_strtoul(argv[3 + idx], NULL, 10);
+ 					buf[2 + idx] = (u8_l)pwrlvl;
+@@ -1112,6 +1122,8 @@
+ {
+ 	u8_l func = 0;
+ 
++	if (argc < 2)
++		return -EINVAL;
+ 	func = command_strtoul(argv[1], NULL, 10);
+ 	AICWFDBG(LOGINFO, "set he off: %d\n", func);
+ 	if(func == 1 || func == 0) {
+@@ -1141,7 +1153,8 @@
+ {
+ 	cmd_rf_setcobcal_t setcob_cal;
+ 
+-	if (argc < 3)
++	/* three parameters: dutid, chip_num, dis_xtal */
++	if (argc < 4)
+ 		return -EINVAL;
+ 	setcob_cal.dutid = command_strtoul(argv[1], NULL, 10);
+ 	setcob_cal.chip_num = command_strtoul(argv[2], NULL, 10);
+@@ -1685,6 +1698,15 @@
+ 	if (argc == 0) {
+ 		return -1;
+ 	}
++	/* A handler that looks at an argument it was not given gets an empty
++	 * string, not a NULL pointer. */
++	{
++		static char no_arg[] = "";
++		int i;
++
++		for (i = argc; i <= CMD_MAXARGS; i++)
++			argv[i] = no_arg;
++	}
+ 
+ 	count = 0;
+ 	cmd = aic_priv_commands;
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aic_vendor.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aic_vendor.c
+@@ -86,22 +86,29 @@
+ 	u8 mkeep_alive_id = 0;
+ 	u8 *ip_pkt = NULL;
+ 	u16 ip_pkt_len = 0;
+-	u8 src_mac[6];
+-	u8 dst_mac[6];
++	u8 src_mac[6] = {0};
++	u8 dst_mac[6] = {0};
+ 	u32 period_msec = 0;
+ 	const struct nlattr *iter;
+ 	struct rwnx_hw *rwnx_hw = wiphy_priv(wiphy);
+ 	struct rwnx_vif *rwnx_vif = container_of(wdev, struct rwnx_vif, wdev);
+ 	gfp_t kflags = in_atomic() ? GFP_ATOMIC : GFP_KERNEL;
+-	printk("%s\n", __func__);
+ 
+ 	nla_for_each_attr(iter, data, len, rem) {
+ 		type = nla_type(iter);
+ 		switch (type) {
+ 		case MKEEP_ALIVE_ATTRIBUTE_ID:
++			if (nla_len(iter) < sizeof(u8)) {
++				ret = -EINVAL;
++				goto exit;
++			}
+ 			mkeep_alive_id = nla_get_u8(iter);
+ 			break;
+ 		case MKEEP_ALIVE_ATTRIBUTE_IP_PKT_LEN:
++			if (nla_len(iter) < sizeof(u16)) {
++				ret = -EINVAL;
++				goto exit;
++			}
+ 			ip_pkt_len = nla_get_u16(iter);
+ 			if (ip_pkt_len > MKEEP_ALIVE_IP_PKT_MAX) {
+ 				ret = -EINVAL;
+@@ -109,9 +116,11 @@
+ 			}
+ 			break;
+ 		case MKEEP_ALIVE_ATTRIBUTE_IP_PKT:
+-			if (!ip_pkt_len) {
++			/* the claimed length has to be covered by the attribute,
++			 * and a repeated attribute must not leak the first copy */
++			if (!ip_pkt_len || ip_pkt || nla_len(iter) < ip_pkt_len) {
+ 				ret = -EINVAL;
+-				printk("ip packet length is 0\n");
++				printk("bad ip packet attribute (len %u/%d)\n", ip_pkt_len, nla_len(iter));
+ 				goto exit;
+ 			}
+ 			ip_pkt = (u8 *)kzalloc(ip_pkt_len, kflags);
+@@ -123,12 +132,24 @@
+ 			memcpy(ip_pkt, (u8 *)nla_data(iter), ip_pkt_len);
+ 			break;
+ 		case MKEEP_ALIVE_ATTRIBUTE_SRC_MAC_ADDR:
++			if (nla_len(iter) < 6) {
++				ret = -EINVAL;
++				goto exit;
++			}
+ 			memcpy(src_mac, nla_data(iter), 6);
+ 			break;
+ 		case MKEEP_ALIVE_ATTRIBUTE_DST_MAC_ADDR:
++			if (nla_len(iter) < 6) {
++				ret = -EINVAL;
++				goto exit;
++			}
+ 			memcpy(dst_mac, nla_data(iter), 6);
+ 			break;
+ 		case MKEEP_ALIVE_ATTRIBUTE_PERIOD_MSEC:
++			if (nla_len(iter) < sizeof(u32)) {
++				ret = -EINVAL;
++				goto exit;
++			}
+ 			period_msec = nla_get_u32(iter);
+ 			break;
+ 		default:
