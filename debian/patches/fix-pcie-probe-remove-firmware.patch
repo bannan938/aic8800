@@ -1,8 +1,8 @@
 Description: pcie: fix probe/remove, interrupt shutdown and firmware loading
  - Terminate the PCI ID table and export it with MODULE_DEVICE_TABLE so the
    module is auto-loaded.
- - Check the return value of pci_enable_msi() (the result of the comparison
-   was assigned instead of the error code).
+ - Propagate the error code of pci_enable_msi() (probe jumped to the
+   error path with a stale ret).
  - Add an irq_shutdown flag; the interrupt handler no longer schedules the
    tasklet while the device is being torn down, and rwnx_platform_off()
    synchronises the IRQ before killing the tasklets.
@@ -14,7 +14,7 @@ Description: pcie: fix probe/remove, interrupt shutdown and firmware loading
  - remove(): stop the kthread before unmapping the BARs, free rx_priv and
    the command buffer.
  - Free the Bluetooth patch table on all error returns.
- - Firmware loader: hand back the allocated buffer instead of the address
+ - Patch loader: write the patch value instead of the truncated address
    of a local variable; NULL check before memset in aic_load_firmware().
  - aicwf_pcie_tran(): free the bounce buffer when DMA mapping fails.
  - Replace mdelay() by msleep() in process context (up to 200 ms of busy
