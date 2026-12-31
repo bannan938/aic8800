@@ -1,0 +1,282 @@
+Description: aic_btusb: stability fixes
+ - SCO tx: drop a kfree() of an skb that the core frees again (double free).
+ - close(): always clear HCI_RUNNING and free partially reassembled frames
+   instead of returning early, so that power off/on cycles work.
+ - disconnect(): cancel work items, kill anchored URBs and free fragments
+   after hci_unregister_dev().
+ - Free a stale sco_skb when the SCO alternate setting changes.
+ - Remove busy-wait retry loops in the isoc resubmit and send_frame paths
+   and an mdelay() under a spinlock in play_deferred().
+ - Send HCI_ISODATA_PKT on the bulk endpoint like ACL data.
+ - Take the SCO codec from HCI_NOTIFY_ENABLE_SCO_* instead of leaving it
+   uninitialised; only call the Bluedroid SCO event hook with Bluedroid.
+ - Drop per-packet and per-download log lines and unused variables.
+Forwarded: no
+---
+--- a/src/USB/driver_fw/drivers/aic_btusb/aic_btusb.c
++++ b/src/USB/driver_fw/drivers/aic_btusb/aic_btusb.c
+@@ -233,7 +233,7 @@
+ #endif
+ }
+ 
+-static void print_error_command(struct sk_buff *skb)
++static void __maybe_unused print_error_command(struct sk_buff *skb)
+ {
+     u16 *opcode = (u16*)(skb->data);
+     u8 *cmd_data = (u8*)(skb->data);
+@@ -3741,7 +3741,7 @@
+     return rv;
+ }
+ 
+-static void check_sco_event(struct urb *urb)
++static void __maybe_unused check_sco_event(struct urb *urb)
+ {
+     u8* opcode = (u8*)(urb->transfer_buffer);
+     u8 status;
+@@ -4009,7 +4009,9 @@
+ 			hdev->stat.err_rx++;
+ 		}
+ #endif
++#if CONFIG_BLUEDROID
+ 		check_sco_event(urb);
++#endif
+     }
+     /* Avoid suspend failed when usb_kill_urb */
+     else if(urb->status == -ENOENT)    {
+@@ -4189,7 +4191,6 @@
+     struct hci_dev *hdev = urb->context;
+     struct btusb_data *data = GET_DRV_DATA(hdev);
+     int i, err;
+-	unsigned int total_length = 0;
+ 
+     AICBT_DBG("%s: urb %p status %d count %d",
+             __func__, urb, urb->status, urb->actual_length);
+@@ -4205,11 +4206,6 @@
+             //AICBT_DBG("%d,%d ,%x,%x,%x  s %d.",
+             //offset, length, data[0], data[1],data[2],urb->iso_frame_desc[i].status);
+ 
+-            if(total_length >= urb->actual_length){
+-                AICBT_ERR("total_len >= actual_length ,return");
+-                break;
+-            }
+-            total_length += length;
+ 
+             if (urb->iso_frame_desc[i].status)
+                 continue;
+@@ -4245,21 +4241,13 @@
+         return;
+ 
+     usb_anchor_urb(urb, &data->isoc_anchor);
+-    i = 0;
+-retry:
+     err = usb_submit_urb(urb, GFP_ATOMIC);
+     if (err < 0) {
+         /* -EPERM: urb is being killed;
+          * -ENODEV: device got disconnected */
+         if (err != -EPERM && err != -ENODEV)
+-            AICBT_ERR("%s: Failed to re-sumbit urb %p, retry %d, err %d",
+-                    __func__, urb, i, err);
+-        if (i < 10) {
+-            i++;
+-            mdelay(1);
+-            goto retry;
+-        }
+-
++            AICBT_ERR("%s: Failed to re-sumbit urb %p, err %d",
++                    __func__, urb, err);
+         usb_unanchor_urb(urb);
+     }
+ }
+@@ -4430,8 +4418,6 @@
+     data->intf->needs_remote_wakeup = 1;
+ 
+ #if (CONFIG_BLUEDROID == 0)
+-		//err = download_patch(data->fw_info,1);
+-		printk(" download_patch %d", err);
+ 		if (err < 0) {
+ 			goto failed;
+ 		}
+@@ -4492,12 +4478,10 @@
+     firmware_info *fw_info;
+     fw_info = data->fw_info;
+ #endif
+-    AICBT_INFO("%s: hci running %lu", __func__, hdev->flags & HCI_RUNNING);
++    AICBT_DBG("%s", __func__);
++
++    clear_bit(HCI_RUNNING, &hdev->flags);
+ 
+-    if (!test_and_clear_bit(HCI_RUNNING, &hdev->flags)){
+-        return 0;
+-    }
+-	
+ 	if (!test_and_clear_bit(BTUSB_INTR_RUNNING, &data->flags)){
+         return 0;
+ 	}
+@@ -4520,6 +4504,9 @@
+     clear_bit(BTUSB_INTR_RUNNING, &data->flags);
+ 
+     btusb_stop_traffic(data);
++#if (CONFIG_BLUEDROID == 0) && (HCI_VERSION_CODE >= KERNEL_VERSION(3, 18, 0))
++    btusb_free_frags(data);
++#endif
+     err = usb_autopm_get_interface(data->intf);
+     if (err < 0)
+         goto failed;
+@@ -4566,8 +4553,6 @@
+     struct urb *urb;
+     unsigned int pipe;
+     int err = 0;
+-    int retries = 0;
+-    u16 *opcode = NULL;
+ 
+     AICBT_DBG("%s: hdev %p, btusb data %p, pkt type %d",
+             __func__, hdev, data, bt_cb(skb)->pkt_type);
+@@ -4610,13 +4595,9 @@
+         break;
+ 
+     case HCI_ACLDATA_PKT:
+-        if (bt_cb(skb)->pkt_type == HCI_COMMAND_PKT) {
+-            print_command(skb);
+-            opcode = (u16*)(skb->data);
+-            printk("aic cmd:0x%04x", *opcode);
+-        } else {
++    case HCI_ISODATA_PKT:
++        if (bt_cb(skb)->pkt_type == HCI_ACLDATA_PKT)
+             print_acl(skb, 1);
+-        }
+         if (!data->bulk_tx_ep)
+             return -ENODEV;
+ 
+@@ -4631,22 +4612,18 @@
+ 			skb->data, skb->len, btusb_tx_complete, skb);
+         urb->transfer_flags |= URB_ZERO_PACKET;
+ 
+-        hdev->stat.acl_tx++;
++        if (bt_cb(skb)->pkt_type == HCI_ACLDATA_PKT)
++            hdev->stat.acl_tx++;
+         break;
+ 
+     case HCI_SCODATA_PKT:
+         print_sco(skb, 1);
+-        if (!data->isoc_tx_ep || !SCO_NUM) {
+-            kfree(skb);
++        if (!data->isoc_tx_ep || !SCO_NUM)
+             return -ENODEV;
+-        }
+ 
+         urb = usb_alloc_urb(BTUSB_MAX_ISOC_FRAMES, GFP_ATOMIC);
+-        if (!urb) {
+-            AICBT_ERR("%s: Failed to allocate mem for sco pkts", __func__);
+-            kfree(skb);
++        if (!urb)
+             return -ENOMEM;
+-        }
+ 
+         pipe = usb_sndisocpipe(data->udev, data->isoc_tx_ep->bEndpointAddress);
+ 
+@@ -4676,19 +4653,11 @@
+ 
+ skip_waking:
+     usb_anchor_urb(urb, &data->tx_anchor);
+-retry:
+     err = usb_submit_urb(urb, GFP_ATOMIC);
+     if (err < 0) {
+-        AICBT_ERR("%s: Failed to submit urb %p, pkt type %d, err %d, retries %d",
+-                __func__, urb, bt_cb(skb)->pkt_type, err, retries);
+-        if ((bt_cb(skb)->pkt_type != HCI_SCODATA_PKT) && (retries < 10)) {
+-            mdelay(1);
+-
+-            if (bt_cb(skb)->pkt_type == HCI_COMMAND_PKT)
+-                print_error_command(skb);
+-            retries++;
+-            goto retry;
+-        }
++        if (err != -EPERM && err != -ENODEV)
++            AICBT_ERR("%s: Failed to submit urb %p, pkt type %d, err %d",
++                    __func__, urb, bt_cb(skb)->pkt_type, err);
+         kfree(urb->setup_packet);
+         usb_unanchor_urb(urb);
+     } else{
+@@ -4718,6 +4687,12 @@
+ 
+     AICBT_DBG("%s: name %s, evt %d", __func__, hdev->name, evt);
+ 
++    /* the core tells us the air mode of the SCO link being set up */
++    if (evt == HCI_NOTIFY_ENABLE_SCO_TRANSP)
++        codec_type = CODEC_MSBC;
++    else if (evt == HCI_NOTIFY_ENABLE_SCO_CVSD)
++        codec_type = CODEC_CVSD;
++
+     if (SCO_NUM != data->sco_num) {
+         data->sco_num = SCO_NUM;
+         schedule_work(&data->work);
+@@ -4837,19 +4812,25 @@
+         if (data->isoc_altsetting != new_alts) {
+ 
+             clear_bit(BTUSB_ISOC_RUNNING, &data->flags);
+-            mdelay(URB_CANCELING_DELAY_MS);
++            msleep(URB_CANCELING_DELAY_MS);
+             usb_kill_anchored_urbs(&data->isoc_anchor);
++#if (CONFIG_BLUEDROID == 0) && (HCI_VERSION_CODE >= KERNEL_VERSION(3, 18, 0))
++            {
++                unsigned long flags;
++
++                spin_lock_irqsave(&data->rxlock, flags);
++                kfree_skb(data->sco_skb);
++                data->sco_skb = NULL;
++                spin_unlock_irqrestore(&data->rxlock, flags);
++            }
++#endif
+ 
+-			printk("%s set_isoc_interface in \r\n", __func__);
+             if (set_isoc_interface(hdev, new_alts) < 0)
+                 return;
+ 			
+         }
+-		
+-		printk("%s set_isoc_interface out \r\n", __func__);
+ 
+         if (!test_and_set_bit(BTUSB_ISOC_RUNNING, &data->flags)) {
+-			printk("%s btusb_submit_isoc_urb\r\n", __func__);
+             if (btusb_submit_isoc_urb(hdev, GFP_KERNEL) < 0)
+                 clear_bit(BTUSB_ISOC_RUNNING, &data->flags);
+             else
+@@ -4947,7 +4928,7 @@
+     struct btusb_data *data;
+     firmware_info *fw_info;
+     struct usb_device *udev;
+-    int ret = 0;
++    int ret __maybe_unused = 0;
+     AICBT_INFO("%s: pm event %ld", __func__, pm_event);
+ 
+     data = container_of(notifier, struct btusb_data, reboot_notifier);
+@@ -5280,6 +5261,20 @@
+ 
+     hci_unregister_dev(hdev);
+ 
++    cancel_work_sync(&data->work);
++    cancel_work_sync(&data->waker);
++    clear_bit(BTUSB_ISOC_RUNNING, &data->flags);
++    clear_bit(BTUSB_BULK_RUNNING, &data->flags);
++    clear_bit(BTUSB_INTR_RUNNING, &data->flags);
++    usb_kill_anchored_urbs(&data->intr_anchor);
++    usb_kill_anchored_urbs(&data->bulk_anchor);
++    usb_kill_anchored_urbs(&data->isoc_anchor);
++    usb_kill_anchored_urbs(&data->tx_anchor);
++    usb_scuttle_anchored_urbs(&data->deferred);
++#if (CONFIG_BLUEDROID == 0) && (HCI_VERSION_CODE >= KERNEL_VERSION(3, 18, 0))
++    btusb_free_frags(data);
++#endif
++
+     if (intf == data->isoc)
+         usb_driver_release_interface(&btusb_driver, data->intf);
+     else if (data->isoc)
+@@ -5362,7 +5357,7 @@
+ 
+         data->tx_in_flight++;
+     }
+-    mdelay(URB_CANCELING_DELAY_MS);
++    /* called under spin_lock_irq(): no delay here */
+     usb_scuttle_anchored_urbs(&data->deferred);
+ }
+ 

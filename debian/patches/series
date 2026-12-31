@@ -34,3 +34,4 @@ fix-linux-7.4-build.patch
 fix-linux-7.3-usb-firmware-init-fs.patch
 feat-pcie-enable-bluetooth.patch
 feat-aic_btusb-add-pcie-combo-id.patch
+fix-aic_btusb-stability.patch
