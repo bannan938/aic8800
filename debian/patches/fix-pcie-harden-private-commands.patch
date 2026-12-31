@@ -1,0 +1,112 @@
+Description: pcie: harden the private ioctl and vendor command handlers
+ - Require CAP_NET_ADMIN for the private command ioctl again (the check
+   was commented out; the handlers reach efuse and register writes).
+ - Make command_strtoul() NULL-safe, initialise argv[], bound the efuse
+   user-data read/write by the size of the buffer and check argc.
+ - Copy ring-buffer names from netlink attributes with nla_strscpy() and
+   zero the reply structures (stack info leak).
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aic_priv_cmd.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aic_priv_cmd.c
+@@ -216,6 +216,13 @@
+ {
+ 	unsigned int result = 0, value, is_neg = 0;
+ 
++	/* handlers index argv[] without checking argc */
++	if (!cp) {
++		if (endp)
++			*endp = NULL;
++		return 0;
++	}
++
+ 	if (*cp == '0') {
+ 		cp++;
+ 		if ((*cp == 'x') && isxdigit(cp[1])) {
+@@ -1024,11 +1031,16 @@
+ 	if (argc <= 1) { // read all
+ 		cmd_ef_usrdata.func = 0;
+ 		cmd_ef_usrdata.cnt = 3;
+-	} else if (argc >= 2) { // read/write
++	} else if (argc >= 3) { // read/write
+ 		cmd_ef_usrdata.func = (u8_l)command_strtoul(argv[1], NULL, 10);
+ 		cmd_ef_usrdata.cnt = (u8_l)command_strtoul(argv[2], NULL, 10);
++		/* cnt indexes usrdata[] on the stack */
++		if (cmd_ef_usrdata.cnt > ARRAY_SIZE(cmd_ef_usrdata.usrdata))
++			return -EINVAL;
+ 		if (cmd_ef_usrdata.func == 1) {
+ 			int idx;
++			if (argc < 3 + cmd_ef_usrdata.cnt)
++				return -EINVAL;
+ 			for (idx = 0; idx < cmd_ef_usrdata.cnt; idx++) {
+ 				cmd_ef_usrdata.usrdata[idx] = (u32_l)command_strtoul(argv[3 + idx], NULL, 16);
+ 			}
+@@ -1655,7 +1667,7 @@
+ 	const struct aic_priv_cmd *cmd, *match = NULL;
+ 	int count;
+ 	int bytes_written = 0;
+-	char *argv[CMD_MAXARGS + 1];
++	char *argv[CMD_MAXARGS + 1] = { NULL };
+ 	int argc;
+ 	struct rwnx_vif *vif = container_of(net->ieee80211_ptr, struct rwnx_vif, wdev);
+ 	struct rwnx_hw *p_rwnx_hw = vif->rwnx_hw;
+@@ -1863,10 +1875,12 @@
+ 	//net_os_wake_lock(net);
+ 
+ 
+-/*	if (!capable(CAP_NET_ADMIN)) {
++	/* RF test / eFuse / regulatory commands: never for unprivileged users.
++	 * The kernel does not check capabilities for SIOCDEVPRIVATE itself. */
++	if (!capable(CAP_NET_ADMIN)) {
+ 		ret = -EPERM;
+ 		goto exit;
+-	}*/
++	}
+ 	if (!ifr->ifr_data) {
+ 		ret = -EINVAL;
+ 		goto exit;
+@@ -1902,7 +1916,7 @@
+ 	}
+ 
+ 	buf_size = max(priv_cmd.total_len, PRIVATE_COMMAND_DEF_LEN);
+-	command = kmalloc((buf_size + 1), GFP_KERNEL);
++	command = kzalloc((buf_size + 1), GFP_KERNEL);
+ 
+ 	if (!command)
+ 	{
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aic_vendor.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aic_vendor.c
+@@ -479,7 +479,7 @@
+ {
+ 	int ret = 0, rem, type, intval, size, i;
+ 	const struct nlattr *iter;
+-	struct wifi_ring_buffer_status rb;
++	struct wifi_ring_buffer_status rb = {0};
+ 
+ 	nla_for_each_attr(iter, data, len, rem) {
+ 		type = nla_type(iter);
+@@ -497,7 +497,7 @@
+ 			size = nla_get_u32(iter);
+ 			break;
+ 		case LOGGER_ATTRIBUTE_RING_NAME:
+-			strcpy(rb.name, nla_data(iter));
++			nla_strscpy(rb.name, iter, sizeof(rb.name));
+ 			break;
+ 		default:
+ 			AICWFDBG(LOGERROR, "%s(%d), Unknown type: %d\n", __func__, __LINE__, type);
+@@ -525,13 +525,13 @@
+ {
+ 	int ret = 0, rem, type, i;
+ 	const struct nlattr *iter;
+-	struct wifi_ring_buffer_status rb;
++	struct wifi_ring_buffer_status rb = {0};
+ 
+ 	nla_for_each_attr(iter, data, len, rem) {
+ 		type = nla_type(iter);
+ 		switch (type) {
+ 		case LOGGER_ATTRIBUTE_RING_NAME:
+-			strcpy(rb.name, nla_data(iter));
++			nla_strscpy(rb.name, iter, sizeof(rb.name));
+ 			break;
+ 		default:
+ 			pr_err("%s(%d), Unknown type: %d\n", __func__, __LINE__, type);
