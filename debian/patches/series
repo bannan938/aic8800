@@ -39,3 +39,4 @@ fix-pcie-probe-remove-firmware.patch
 fix-pcie-data-path.patch
 fix-pcie-control-path.patch
 fix-pcie-harden-private-commands.patch
+fix-pcie-command-queue.patch
