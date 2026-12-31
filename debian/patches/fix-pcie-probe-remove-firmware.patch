@@ -1,0 +1,392 @@
+Description: pcie: fix probe/remove, interrupt shutdown and firmware loading
+ - Terminate the PCI ID table and export it with MODULE_DEVICE_TABLE so the
+   module is auto-loaded.
+ - Check the return value of pci_enable_msi() (the result of the comparison
+   was assigned instead of the error code).
+ - Add an irq_shutdown flag; the interrupt handler no longer schedules the
+   tasklet while the device is being torn down, and rwnx_platform_off()
+   synchronises the IRQ before killing the tasklets.
+ - The RX buffer replenish thread no longer caches a NULL rwnx_hw pointer
+   read before the Wi-Fi core was initialised, and honours
+   kthread_should_stop().
+ - probe(): unwind correctly on every failure, return -ENOMEM when RX
+   initialisation fails, do not leave g_rwnx_plat dangling.
+ - remove(): stop the kthread before unmapping the BARs, free rx_priv and
+   the command buffer.
+ - Free the Bluetooth patch table on all error returns.
+ - Firmware loader: hand back the allocated buffer instead of the address
+   of a local variable; NULL check before memset in aic_load_firmware().
+ - aicwf_pcie_tran(): free the bounce buffer when DMA mapping fails.
+ - Replace mdelay() by msleep() in process context (up to 200 ms of busy
+   waiting during firmware load).
+ - Route LOG_INFO through pr_debug and drop %px pointer prints.
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie.c
+@@ -23,7 +23,9 @@
+ static const struct pci_device_id aic8820_pci_ids[] = {
+     {PCI_DEVICE(AIC8800D80_PCI_VENDOR_ID,AIC8800D80_PCI_DEVICE_ID)},
+     {PCI_DEVICE(AIC8800D80X2_PCI_VENDOR_ID,AIC8800D80X2_PCI_DEVICE_ID)},
++    {0,}
+ };
++MODULE_DEVICE_TABLE(pci, aic8820_pci_ids);
+ 
+ #ifdef CONFIG_WS
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0)
+@@ -257,7 +259,7 @@
+     struct aic_pci_dev *pciedev = (struct aic_pci_dev *) dev_id;
+ 
+     //printk("%s:%lx\n", __func__);
+-    if(pciedev->rwnx_hw) {
++    if(pciedev->rwnx_hw && !READ_ONCE(pciedev->irq_shutdown)) {
+         disable_irq_nosync(irq);
+         pciedev->rwnx_hw->is_irq_disable = 1;
+         tasklet_schedule(&pciedev->rwnx_hw->task);
+@@ -375,6 +377,7 @@
+     aicbt_patch_info_unpack(&patch_info, head);
+     if(patch_info.info_len == 0) {
+         printk("%s, aicbt_patch_info_unpack fail\n", __func__);
++        aicbt_patch_table_free(head);
+         return -1;
+     }
+ 
+@@ -382,19 +385,22 @@
+ 
+ 	if(rwnx_plat_bin_fw_upload_2(rwnx_hw, patch_info.addr_adid, FW_ADID_BASE_NAME_8800D80_U02)) {
+ 		printk("%s load patch fail 1\n", __func__);
++		aicbt_patch_table_free(head);
+ 		return -1;
+ 	}
+ 	if(rwnx_plat_bin_fw_upload_2(rwnx_hw, patch_info.addr_patch, FW_PATCH_BASE_NAME_8800D80_U02)) {
+ 		printk("%s load patch fail 2\n", __func__);
++		aicbt_patch_table_free(head);
+ 		return -1;
+ 	}
+     if (aicbt_ext_patch_data_load(rwnx_hw, &patch_info)) {
++        aicbt_patch_table_free(head);
+         return -1;
+     }
+ 	if (aicbt_patch_table_load(rwnx_hw, head)) {
+         return -1;
+     }
+-	mdelay(15);
++	msleep(15);
+ #endif
+ 
+ 	#ifndef CONFIG_ROM_PATCH_EN
+@@ -472,7 +478,7 @@
+ 		return ret;
+ 	}
+ 
+-	mdelay(200);
++	msleep(200);
+ 	rwnx_hw->pci_suspending = 0;
+ 
+ 	return ret;
+@@ -580,7 +586,7 @@
+ 		goto out_request;
+ 	}
+ 	
+-	if(pci_enable_msi(pci_dev)) {
++	if((ret = pci_enable_msi(pci_dev))) {
+ 		dev_err(&(pci_dev->dev), "pci_enable_msi failed\n");
+ 		goto out_msi;
+ 	}
+@@ -802,7 +808,8 @@
+ 	ret = aicwf_pcie_init(pciedev);
+ 	if(ret) {
+ 		printk("%s: pci init fail\n", __func__);
+-		goto free;
++		/* aicwf_pcie_init() has already undone its own work */
++		goto free_mem;
+ 	}
+ 
+ 	if(pciedev->chip_id == PRODUCT_ID_AIC8800D80X2 || pciedev->bar_count == 1) {
+@@ -829,26 +836,38 @@
+ 	goto out;
+ 
+ free:
+-#ifdef CONFIG_WS
+-	unregister_ws();
+-#endif
++	bus_if->state = BUS_DOWN_ST;
++	if (bus_if->busrx_thread) {
++		complete_all(&bus_if->busrx_trgg);
++		kthread_stop(bus_if->busrx_thread);
++		bus_if->busrx_thread = NULL;
++	}
+ 	free_irq(pci_dev->irq, pciedev);
+ 	pci_disable_device(pci_dev);
+-	iounmap(pciedev->pci_bar0_vaddr);
+-	if(pciedev->chip_id == PRODUCT_ID_AIC8800D80) {
++	if (pciedev->pci_bar0_vaddr)
++		iounmap(pciedev->pci_bar0_vaddr);
++	if (pciedev->pci_bar1_vaddr)
+ 		iounmap(pciedev->pci_bar1_vaddr);
++	if (pciedev->pci_bar2_vaddr)
+ 		iounmap(pciedev->pci_bar2_vaddr);
+-	}
+ 	pci_release_regions(pci_dev);
+ 	pci_clear_master(pci_dev);
+ 	pci_disable_msi(pci_dev);
+ 
+ 	if(pciedev->rx_priv)
+ 		aicwf_rx_deinit(pciedev->rx_priv);
++	kfree(bus_if->cmd_buf);
++free_mem:
++#ifdef CONFIG_WS
++	unregister_ws();
++#endif
++	dev_set_drvdata(&pci_dev->dev, NULL);
+ 	kfree(bus_if);
+-	if(g_rwnx_plat)
+-		kfree(g_rwnx_plat);
++	kfree(g_rwnx_plat);
++	g_rwnx_plat = NULL;
+ 	kfree(pciedev);
++	/* do not make module init wait for the registration timeout */
++	aicwf_hostif_fail();
+ out:
+ 	return ret;
+ }
+@@ -879,6 +898,11 @@
+ #ifdef CONFIG_WS
+ 	unregister_ws();
+ #endif
++	if (bus_if->busrx_thread) {
++		complete_all(&bus_if->busrx_trgg);
++		kthread_stop(bus_if->busrx_thread);
++		bus_if->busrx_thread = NULL;
++	}
+ 	free_irq(pci_dev->irq, pci);
+ 	pci_disable_device(pci_dev);
+ 	if (pci->pci_bar0_vaddr) {
+@@ -896,17 +920,13 @@
+ 	pci_clear_master(pci_dev);
+ 	pci_disable_msi(pci_dev);
+ 
+-#ifdef AICWF_PCIE_SUPPORT
+-	if (pci->bus_if->busrx_thread) {
+-		complete_all(&pci->bus_if->busrx_trgg);
+-		kthread_stop(pci->bus_if->busrx_thread);
+-		pci->bus_if->busrx_thread = NULL;
+-	}
+-#endif
+-
++	if (pci->rx_priv)
++		aicwf_rx_deinit(pci->rx_priv);
++	kfree(bus_if->cmd_buf);
++	dev_set_drvdata(&pci_dev->dev, NULL);
+ 	kfree(bus_if);
+-	if(g_rwnx_plat)
+-		kfree(g_rwnx_plat);
++	kfree(g_rwnx_plat);
++	g_rwnx_plat = NULL;
+ 	kfree(pci);
+ }
+ 
+@@ -1101,9 +1121,8 @@
+ {
+ 	struct aicwf_rx_priv *rx_priv = (struct aicwf_rx_priv *)data;
+ 	struct aicwf_bus *bus_if = rx_priv->pciedev->bus_if;
+-	struct rwnx_hw *rwnx_hw = rx_priv->pciedev->rwnx_hw;
++	struct rwnx_hw *rwnx_hw;
+ 
+-	//printk("rwnx_hw = %px \n",rwnx_hw);
+ 	while (1) {
+ 		if (kthread_should_stop()) {
+ 			AICWFDBG(LOGERROR, "pcie busrx thread stop\n");
+@@ -1117,16 +1136,21 @@
+ 			if (bus_if->state == BUS_DOWN_ST)
+ 				continue;
+ 
+-			printk("%s trigger \n",__func__);
+-			printk("trigger rwnx_hw = %px \n",rwnx_hw);
++			/* rwnx_hw does not exist yet when this thread is created */
++			rwnx_hw = READ_ONCE(rx_priv->pciedev->rwnx_hw);
++			if (!rwnx_hw || !rwnx_hw->ipc_env ||
++			    READ_ONCE(rx_priv->pciedev->irq_shutdown))
++				continue;
++
+ 			for(;atomic_read(&rwnx_hw->rxbuf_cnt) < rwnx_hw->ipc_env->rxbuf_nb;){
++				if (kthread_should_stop() || bus_if->state == BUS_DOWN_ST ||
++				    READ_ONCE(rx_priv->pciedev->irq_shutdown))
++					break;
+ 				if(rwnx_ipc_rxbuf_alloc(rwnx_hw)){
+-					printk("pcie_rxbuf_rep_thread rxbuf alloc fail,now rxbuf_cnt = %d \n",atomic_read(&rwnx_hw->rxbuf_cnt));
++					pr_warn_ratelimited("aic8800: rxbuf refill failed, rxbuf_cnt = %d\n",atomic_read(&rwnx_hw->rxbuf_cnt));
+ 					msleep(10);
+-					//break;
+ 				}
+ 			}
+-			printk("%s out \n",__func__);
+ 		}
+ 	}
+ 
+@@ -1187,8 +1211,7 @@
+     rx_priv = aicwf_rx_init(pciedev);
+     if(!rx_priv) {
+         txrx_err("rx init failed\n");
+-        ret = -1;
+-        //goto out_free_bus;
++        return -ENOMEM;
+     }
+     pciedev->rx_priv = rx_priv;
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie.h
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie.h
+@@ -34,6 +34,9 @@
+ 
+ struct aic_pci_dev {
+     struct rwnx_hw *rwnx_hw;
++	/* set before rwnx_hw is torn down; the hard irq handler must not
++	 * schedule the tasklet any more */
++	u8 irq_shutdown;
+ 	struct pci_dev *pci_dev;
+ 	struct aicwf_bus *bus_if;
+ 	struct aicwf_rx_priv *rx_priv;
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/pcie_host.h
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/pcie_host.h
+@@ -38,6 +38,7 @@
+ 
+ extern int aicwf_pcie_platform_init(struct aic_pci_dev *pcidev);
+ extern void aicwf_hostif_ready(void);
++extern void aicwf_hostif_fail(void);
+ extern int pcie_host_msg_push(struct ipc_host_env_tag *env, void *msg_buf, uint16_t len);
+ extern void pcie_txdesc_push(struct rwnx_hw *rwnx_hw, struct rwnx_sw_txhdr *sw_txhdr,
+                           struct sk_buff *skb, int hw_queue);
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie_api.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie_api.c
+@@ -220,7 +220,8 @@
+     addr_dma = dma_map_single(dev, addr_cpu, blen, dma_dir);
+     if(dma_mapping_error(dev, addr_dma))
+     {
+-        kfree(addr_cpu);
++        if (rem)
++            kfree(addr_cpu);
+         LOG_WARN("dma_map_single for test failed");
+         return -2;
+     }
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie_api.h
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie_api.h
+@@ -88,19 +88,21 @@
+     u32 next;
+ };
+ 
++/* LOG_INFO fires several times per DMA transfer (thousands of lines per
++ * firmware load); keep it behind dynamic debug. */
+ #ifndef LOG_INFO
+ #define LOG_INFO(fmt, args...) \
+-		printk("aicpcie: " fmt, ##args)
++		pr_debug("aicpcie: " fmt "\n", ##args)
+ #endif
+ 
+ #ifndef LOG_ERROR
+ #define LOG_ERROR(fmt, args...) \
+-		printk("aicpcie: " fmt, ##args)
++		pr_err("aicpcie: " fmt "\n", ##args)
+ #endif
+ 
+ #ifndef LOG_WARN
+ #define LOG_WARN(fmt, args...) \
+-		printk("aicpcie: " fmt, ##args)
++		pr_warn("aicpcie: " fmt "\n", ##args)
+ #endif
+ 
+ void aicwf_pcie_cfg_x(struct aic_pci_dev *adev, u32 addr, u32 wr);
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_platform.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_platform.c
+@@ -1000,9 +1000,9 @@
+ 	}
+ 
+ 	if (testmode == 0)
+-		mdelay(500);
++		msleep(500);
+ 	else
+-		mdelay(5000);
++		msleep(5000);
+ 
+ 	return err;
+ }
+@@ -1980,7 +1980,6 @@
+ 
+     /* start to read from firmware file */
+     buffer = vmalloc(size);
+-    memset(buffer, 0, size);
+     if(!buffer){
+             *fw_buf=NULL;
+             __putname(path);
+@@ -1988,6 +1987,7 @@
+             fp=NULL;
+             return -1;
+     }
++    memset(buffer, 0, size);
+ 
+ 
+     #if LINUX_VERSION_CODE > KERNEL_VERSION(4, 13, 16)
+@@ -3354,7 +3354,7 @@
+ 			data += 2;
+ 		}
+ 		if (p->type == AICBT_PT_PWRON)
+-			mdelay(100);
++			msleep(100);
+ 		//	udelay(500);
+ 	}
+ 
+@@ -3402,7 +3402,7 @@
+ 						bar_index = 2;
+ 					}
+ 					//printk("%s addr:0x%x data:0x%x bar%d\n", __func__, mem_w_add, mem_w_data, bar_index);
+-					*mem_addr = (uint32_t) &mem_w_data;
++					*mem_addr = mem_w_data;
+ 				}
+ 		}
+ 		for (index = 0; index < patch_info->ext_patch_nb; index++){
+@@ -3726,25 +3726,30 @@
+         aicbt_patch_info_unpack(&patch_info, head);
+         if(patch_info.info_len == 0) {
+             printk("%s, aicbt_patch_info_unpack fail\n", __func__);
++            aicbt_patch_table_free(head);
+             return -1;
+         }
+ 
+-        printk("addr_adid 0x%x, addr_patch 0x%x\n", patch_info.addr_adid, patch_info.addr_patch);
++        AICWFDBG(LOGINFO, "addr_adid 0x%x, addr_patch 0x%x\n", patch_info.addr_adid, patch_info.addr_patch);
+ 
++        /* head is only released by aicbt_patch_table_load() */
+         if(rwnx_plat_bin_fw_upload_2(rwnx_hw, patch_info.addr_adid, FW_ADID_BASE_NAME_8800D80_U02)) {
++            aicbt_patch_table_free(head);
+             return -1;
+         }
+         if(rwnx_plat_bin_fw_upload_2(rwnx_hw, patch_info.addr_patch, FW_PATCH_BASE_NAME_8800D80_U02)) {
++            aicbt_patch_table_free(head);
+             return -1;
+         }
+         if (aicbt_ext_patch_data_load(rwnx_hw, &patch_info)) {
++            aicbt_patch_table_free(head);
+             return -1;
+         }
+         if (aicbt_patch_table_load(rwnx_hw, head)) {
+             return -1;
+         }
+ 
+-        mdelay(100);
++        msleep(100);
+     }
+ 	#endif
+ 
+@@ -3813,6 +3818,13 @@
+ {
+ #if defined(AICWF_USB_SUPPORT) || defined(AICWF_SDIO_SUPPORT)  || defined(AICWF_PCIE_SUPPORT)
+ 	rwnx_hw->plat->enabled = false;
++#ifdef AICWF_PCIE_SUPPORT
++	/* The irq stays requested until pci remove(), but rwnx_hw (and the
++	 * tasklet inside it) is freed right after this. Stop the hard irq
++	 * handler from scheduling it. */
++	WRITE_ONCE(rwnx_hw->pcidev->irq_shutdown, 1);
++	synchronize_irq(rwnx_hw->pcidev->pci_dev->irq);
++#endif
+ 	tasklet_kill(&rwnx_hw->task);
+ 	tasklet_kill(&rwnx_hw->task_txrestart);
+ 	return ;
