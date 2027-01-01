@@ -1,0 +1,210 @@
+Description: PCIe: held TCP ACKs on close, P2P timer and wdev teardown
+ * TCP ACK filter: the timer of an ACK that is held back transmitted on its
+   interface whatever state that was in, also while rwnx_close() was taking
+   it down, and kept a pointer to the interface. rwnx_close() now drops the
+   ACKs held for the interface and waits for a running timer first
+   (tcp_ack_drop_vif()).
+ * p2p_alive_timer: stop_p2p_device only waited for the timer when it was
+   pending, not for a handler already running on the interface; the timer
+   could also be armed by a scan after the P2P device was deleted and be
+   pending when rwnx_hw was freed. The handler walks the interface list
+   under cb_lock.
+ * rwnx_wdev_unregister() removed the P2P device without the wiphy mutex
+   that cfg80211_unregister_wdev() requires, so a running nl80211 request
+   could use it while it was freed. Taken for the P2P device only: a netdev
+   that is up must still be unregistered without it.
+ * rwnx_task(): a frame pushed a second time for a retry sits in two
+   completion slots; only the slot of the last push releases it.
+ Tested on the card: as round 9, plus TCP download during unbind (8),
+ link down (6), disconnect (6) and at suspend entry (2).
+Author: bannan938 <127300889+bannan938@users.noreply.github.com>
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_tcp_ack.c	2027-01-01 03:31:42.889177099 +0100
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_tcp_ack.c	2027-01-01 20:45:14.402749928 +0100
+@@ -131,6 +131,50 @@
+ 	}
+ }
+ 
++/*
++ * Drop the ACKs that are held back for an interface, and wait for a timer that
++ * is sending one on it right now. Nothing may be transmitted on the interface
++ * any more when this is called, or a new ACK could be held again.
++ * Waits for the handler, which takes the seqlock and tx_lock: process context,
++ * without any of the driver's spinlocks.
++ */
++void tcp_ack_drop_vif(struct rwnx_hw *priv, struct rwnx_vif *vif)
++{
++	int i;
++	struct tcp_ack_info *ack_info;
++	struct msg_buf *drop_msg;
++
++	for (i = 0; i < TCP_ACK_NUM; i++) {
++		ack_info = &priv->ack_m.ack_info[i];
++		drop_msg = NULL;
++
++		/* The handler takes msgbuf out of the entry before it sends it,
++		 * so an empty entry alone does not mean that it is done. */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
++		timer_delete_sync(&ack_info->timer);
++#else
++		del_timer_sync(&ack_info->timer);
++#endif
++		write_seqlock_bh(&ack_info->seqlock);
++		if (ack_info->msgbuf && ack_info->msgbuf->rwnx_vif == vif) {
++			drop_msg = ack_info->msgbuf;
++			ack_info->msgbuf = NULL;
++		} else if (ack_info->msgbuf && !timer_pending(&ack_info->timer)) {
++			/* held for another interface: it still has to go out */
++			mod_timer(&ack_info->timer,
++				  (jiffies + msecs_to_jiffies(5)));
++		}
++		write_sequnlock_bh(&ack_info->seqlock);
++
++		if (drop_msg) {
++			write_seqlock_bh(&priv->txdata_reserved_seqlock);
++			priv->txdata_reserved--;
++			write_sequnlock_bh(&priv->txdata_reserved_seqlock);
++			intf_tcp_drop_msg(priv, drop_msg);
++		}
++	}
++}
++
+ /* @plen: number of bytes at @buf. Nothing beyond it is looked at. */
+ static int tcp_check_quick_ack(unsigned char *buf, unsigned int plen,
+ 				      struct tcp_ack_msg *msg)
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_tcp_ack.h	2026-12-31 23:45:34.595947808 +0100
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_tcp_ack.h	2027-01-01 20:45:14.403026150 +0100
+@@ -79,6 +79,8 @@
+ 
+ void tcp_ack_deinit(struct rwnx_hw *priv);
+ 
++void tcp_ack_drop_vif(struct rwnx_hw *priv, struct rwnx_vif *vif);
++
+ 
+ int is_drop_tcp_ack(struct tcphdr *tcphdr, int tcp_tot_len, unsigned short *win_scale);
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_irqs.c	2027-01-01 20:14:33.979933765 +0100
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_irqs.c	2027-01-01 20:45:14.424566645 +0100
+@@ -388,7 +388,10 @@
+                  * step: a frame waiting for its retry can be dropped from the
+                  * txq on another CPU, see rwnx_txq_drop_skb(). */
+                 spin_lock(&rwnx_hw->tx_lock);
+-                release = !sw_txhdr->need_cfm || sw_txhdr->cfmd;
++                /* A frame pushed again for a retry is in two slots: only the
++                 * slot of its last push (idx) may release it. */
++                release = (!sw_txhdr->need_cfm || sw_txhdr->cfmd) &&
++                          sw_txhdr->idx == txcfm_idx;
+                 rwnx_hw->ipc_env->txcfm[txcfm_idx] = NULL;
+                 spin_unlock(&rwnx_hw->tx_lock);
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c	2027-01-01 20:14:33.981335745 +0100
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c	2027-01-01 20:45:14.403934223 +0100
+@@ -1301,6 +1301,13 @@
+ 
+ 	netdev_info (dev, "CLOSE");
+ 
++#ifdef CONFIG_FILTER_TCP_ACK
++	/* The stack does not transmit on this interface any more, but the timer
++	 * of an ACK that is held back does, whatever state the interface is in.
++	 * It points to rwnx_vif, which may be freed once we are closed. */
++	tcp_ack_drop_vif(rwnx_hw, rwnx_vif);
++#endif
++
+ 	rwnx_radar_cancel_cac (&rwnx_hw->radar);
+ 
+ 	/* Abort scan request on the vif */
+@@ -1930,6 +1937,8 @@
+ 	if (!rwnx_vif)
+ 		return;
+ 
++	/* rwnx_vif_forget() takes an interface off the list before it is freed */
++	spin_lock_bh(&rwnx_hw->cb_lock);
+ 	list_for_each_entry_safe(rwnx_vif1, tmp, &rwnx_hw->vifs, list) {
+ 		if ((rwnx_hw->avail_idx_map & BIT(rwnx_vif1->drv_vif_index)) == 0) {
+ 			switch (RWNX_VIF_TYPE(rwnx_vif1)) {
+@@ -1943,6 +1952,7 @@
+ 			}
+ 	   }
+ 	}
++	spin_unlock_bh(&rwnx_hw->cb_lock);
+ 
+ 	if (p2p)
+ 		atomic_set(&rwnx_hw->p2p_alive_timer_count, 0);
+@@ -2381,8 +2391,17 @@
+ 		rwnx_vif_forget(rwnx_hw, rwnx_vif);
+ 		rwnx_hw->avail_idx_map |= BIT(rwnx_vif->drv_vif_index);
+ 		rwnx_vif->ndev = NULL;
+-		if (rwnx_hw->p2p_dev_vif == rwnx_vif)
++		if (rwnx_hw->p2p_dev_vif == rwnx_vif) {
+ 			rwnx_hw->p2p_dev_vif = NULL;
++			/* The timer can be armed without the P2P device (scan
++			 * on another interface). From now on its handler finds
++			 * no device; wait for one that still uses this one. */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
++			timer_delete_sync(&rwnx_hw->p2p_alive_timer);
++#else
++			del_timer_sync(&rwnx_hw->p2p_alive_timer);
++#endif
++		}
+ 		kfree(rwnx_vif);
+ 		return 0;
+ 	}
+@@ -2551,13 +2570,13 @@
+ 
+ 	if (rwnx_vif == rwnx_hw->p2p_dev_vif) {
+ 		rwnx_hw->is_p2p_alive = 0;
+-		if (timer_pending(&rwnx_hw->p2p_alive_timer)) {
++		/* not only if it is pending: a handler that is running is not,
++		 * and it works on the same interface */
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+-			timer_delete_sync(&rwnx_hw->p2p_alive_timer);
++		timer_delete_sync(&rwnx_hw->p2p_alive_timer);
+ #else
+-			del_timer_sync(&rwnx_hw->p2p_alive_timer);
++		del_timer_sync(&rwnx_hw->p2p_alive_timer);
+ #endif
+-		}
+ 
+ 		if (rwnx_vif->up) {
+ 			rwnx_send_remove_if(rwnx_hw, rwnx_vif->vif_index, true);
+@@ -6002,12 +6021,24 @@
+ {
+ 	struct rwnx_vif *rwnx_vif, *tmp;
+ 
+-	/* RTNL only, as when cfg80211 calls del_virtual_intf. The wiphy mutex
++	/* RTNL only for a netdev. The wiphy mutex
+ 	 * must NOT be held here: unregistering an interface that is up closes
+ 	 * it, and cfg80211's netdev notifier takes that mutex itself
+ 	 * (cfg80211_leave), which would dead-lock the unload. */
+ 	rtnl_lock();
+ 	list_for_each_entry_safe(rwnx_vif, tmp, &rwnx_hw->vifs, list) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
++		/* A P2P device has no netdev, so no notifier either, and is
++		 * freed right away: the mutex keeps out an nl80211 request
++		 * that is still using it. Same locks as when cfg80211 calls
++		 * del_virtual_intf. */
++		if (!rwnx_vif->wdev.netdev) {
++			wiphy_lock(rwnx_hw->wiphy);
++			rwnx_cfg80211_del_iface(rwnx_hw->wiphy, &rwnx_vif->wdev);
++			wiphy_unlock(rwnx_hw->wiphy);
++			continue;
++		}
++#endif
+ 		rwnx_cfg80211_del_iface(rwnx_hw->wiphy, &rwnx_vif->wdev);
+ 	}
+ 	rtnl_unlock();
+@@ -6837,6 +6868,14 @@
+ 	rwnx_wdev_unregister(rwnx_hw);
+ 	/* the interfaces are gone, nothing can start a scan any more */
+ 	cancel_delayed_work_sync(&rwnx_hw->scan_wd_work);
++	/* A scan may have armed this after the P2P device was deleted. (Only set
++	 * up when there has been one.) */
++	if (rwnx_hw->p2p_alive_timer.function)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
++		timer_delete_sync(&rwnx_hw->p2p_alive_timer);
++#else
++		del_timer_sync(&rwnx_hw->p2p_alive_timer);
++#endif
+ 
+ 	if(rwnx_hw->wiphy && rwnx_hw->wiphy->registered){
+ #ifdef CONFIG_RFKILL_POLL
