@@ -1,0 +1,602 @@
+Description: pcie: do not trust lengths and indices in the RX/TX data path
+ From a review of everything that parses data from the air or from the
+ device:
+ - A data frame shorter than its headers made skb_pull() fail silently; the
+   following skb_push() then moved the start of the frame back into the
+   descriptor the device writes in front of it, and copying the addresses
+   overwrote the interface and station indices after they had been checked.
+   Such frames are dropped.
+ - arpoffload_proc() parsed IP, UDP and DHCP options of received frames
+   without any length check (an option loop that could run far past the
+   packet). Rewritten with bounds.
+ - TCP-ACK filter: the option parser left its switch, not its loop, on end
+   of list and on malformed options; the header parsers did not look at the
+   packet length.
+ - Use after free of the RX descriptor after a defragmented frame.
+ - FT action frames: negative IE length for short frames.
+ - AP mode: non-QoS frames that were only re-sent were leaked.
+ - RX statistics and the radiotap header indexed tables with negative or
+   unchecked rate/band values; the monitor path trusted the frame length.
+ - Multi-buffer frames: the announced length must fit the buffers that are
+   actually copied.
+ - TX credit indication: station index and TID are range checked.
+ - Wait for the TCP-ACK timers and cancel the radar work items on teardown.
+ - Two uninitialised variables found by gcc -fanalyzer.
+ And from a review of whether the code does what it says:
+ - The receive half of the TCP-ACK filter was handed the IP header but
+   parsed it as an Ethernet header, so it never recognised a segment with
+   PSH set and the "answer quickly" path of the transmit half never ran.
+ - ACKs that carry SACK blocks or unknown options were thinned out like
+   plain ACKs, which slows down loss recovery. They are sent as they are.
+ - The "late RTP packet" test in the reorder buffer looked at one payload
+   byte without checking for UDP, and so also dropped late TCP segments.
+ - A fragment whose first part is missing was converted and delivered as
+   if it were a complete frame.
+ - Radiotap: missing "else" in the VHT bandwidth field, HE fields OR-ed
+   into an uninitialised struct.
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.c
+@@ -294,13 +294,16 @@
+ 		}
+ 	} else {
+ 		int idx = legrates_lut[rxvect->leg_rate].idx;
+-		if (idx < 4) {
++		if (idx < 0) {
++			/* no such legacy rate: do not count it (the index would go negative) */
++			rate_idx = rate_stats->size;
++		} else if (idx < 4) {
+ 			rate_idx = idx * 2 + rxvect->pre_type;
+ 		} else {
+ 			rate_idx = N_CCK + idx - 4;
+ 		}
+ 	}
+-	if (rate_idx < rate_stats->size) {
++	if (rate_idx >= 0 && rate_idx < rate_stats->size) {
+ 		if (!rate_stats->table[rate_idx])
+ 			rate_stats->rate_cnt++;
+ 		rate_stats->table[rate_idx]++;
+@@ -448,7 +451,7 @@
+ 	REG_SW_SET_PROFILING(rwnx_hw, SW_PROF_IEEE80211RX);
+ 
+ 	#ifdef CONFIG_FILTER_TCP_ACK
+-	filter_rx_tcp_ack(rwnx_hw,rx_skb->data, cpu_to_le16(rx_skb->len));
++	filter_rx_tcp_ack(rwnx_hw, skb_mac_header(rx_skb), rx_skb->len + ETH_HLEN);
+ 	#endif
+ 
+ 	#ifdef CONFIG_RX_NETIF_RECV_SKB //modify by aic
+@@ -508,6 +511,10 @@
+ 								 RWNX_VIF_TYPE(rwnx_vif), 0, NULL, NULL);
+ #endif
+ 		count = skb_queue_len(&list);
++		if (count == 0) {
++			/* nothing could be extracted; the skb was consumed */
++			return true;
++		}
+ 		if (count > ARRAY_SIZE(rwnx_hw->stats.amsdus_rx))
+ 			count = ARRAY_SIZE(rwnx_hw->stats.amsdus_rx);
+ 		rwnx_hw->stats.amsdus_rx[count - 1]++;
+@@ -631,7 +638,7 @@
+             REG_SW_SET_PROFILING(rwnx_hw, SW_PROF_IEEE80211RX);
+ 
+ 			#ifdef CONFIG_FILTER_TCP_ACK
+-			filter_rx_tcp_ack(rwnx_hw,rx_skb->data, cpu_to_le16(rx_skb->len));
++			filter_rx_tcp_ack(rwnx_hw, skb_mac_header(rx_skb), rx_skb->len + ETH_HLEN);
+ 			#endif
+ 
+             #ifdef CONFIG_RX_NETIF_RECV_SKB //modify by aic
+@@ -922,6 +929,9 @@
+ 		struct cfg80211_ft_event_params ft_event;
+ 		ft_event.target_ap = (uint8_t *)&mgmt->u.action + ETH_ALEN + 2;
+ 		ft_event.ies = (uint8_t *)&mgmt->u.action + ETH_ALEN * 2 + 2;
++		/* a frame too short for the fixed part would give a negative length */
++		if (skb->len < (ft_event.ies - (uint8_t *)mgmt))
++			return;
+ 		ft_event.ies_len = skb->len - (ft_event.ies - (uint8_t *)mgmt);
+ 		ft_event.ric_ies = NULL;
+ 		ft_event.ric_ies_len = 0;
+@@ -1163,12 +1173,17 @@
+ 		*pos = 0;
+ 	} else {
+ 		struct ieee80211_supported_band *band =
+-				rwnx_hw->wiphy->bands[phy_info->phy_band];
++				phy_info->phy_band < NUM_NL80211_BANDS ?
++				rwnx_hw->wiphy->bands[phy_info->phy_band] : NULL;
+ 		rtap->it_present |= cpu_to_le32(1 << IEEE80211_RADIOTAP_RATE);
+-		BUG_ON((rate_idx = legrates_lut[rxvect->leg_rate].idx) == -1);
++		rate_idx = legrates_lut[rxvect->leg_rate].idx;
+ 		if (phy_info->phy_band == NL80211_BAND_5GHZ)
+ 			rate_idx -= 4;  /* rwnx_ratetable_5ghz[0].hw_value == 4 */
+-		*pos = DIV_ROUND_UP(band->bitrates[rate_idx].bitrate, 5);
++		/* values from the device: report rate 0 instead of indexing with them */
++		if (band && rate_idx >= 0 && rate_idx < band->n_bitrates)
++			*pos = DIV_ROUND_UP(band->bitrates[rate_idx].bitrate, 5);
++		else
++			*pos = 0;
+ 	}
+ 	pos++;
+ 
+@@ -1267,7 +1282,7 @@
+ 		// bandwidth
+ 		if (rxvect->ch_bw == PHY_CHNL_BW_40)
+ 			*pos++ = 1;
+-		if (rxvect->ch_bw == PHY_CHNL_BW_80)
++		else if (rxvect->ch_bw == PHY_CHNL_BW_80)
+ 			*pos++ = 4;
+ 		else if ((rxvect->ch_bw == PHY_CHNL_BW_160)
+ 				&& phy_info->phy_center2_freq)
+@@ -1295,7 +1310,7 @@
+ 
+ 	// Check for HE frames
+ 	if (rxvect->format_mod == FORMATMOD_HE_SU) {
+-		struct ieee80211_radiotap_he he;
++		struct ieee80211_radiotap_he he = { 0 };	/* fields are OR-ed in below */
+ 		#define HE_PREP(f, val) cpu_to_le16(FIELD_PREP(IEEE80211_RADIOTAP_HE_##f, val))
+ 		#define D1_KNOWN(f) cpu_to_le16(IEEE80211_RADIOTAP_HE_DATA1_##f##_KNOWN)
+ 		#define D2_KNOWN(f) cpu_to_le16(IEEE80211_RADIOTAP_HE_DATA2_##f##_KNOWN)
+@@ -1400,9 +1415,8 @@
+ 	skb->pkt_type = PACKET_OTHERHOST;
+ 	skb->protocol = htons(ETH_P_802_2);
+ 
+-#ifdef CONFIG_FILTER_TCP_ACK
+-	filter_rx_tcp_ack(rwnx_hw,skb->data, cpu_to_le16(skb->len));
+-#endif
++	/* (monitor frames are radiotap + 802.11, not Ethernet: nothing for the
++	 * TCP-ACK filter to look at) */
+     local_bh_disable();
+ 	netif_receive_skb(skb);
+     local_bh_enable();
+@@ -1499,9 +1513,8 @@
+     skb->protocol = htons(ETH_P_802_2);
+ 
+     rwnx_ipc_buf_e2a_release(rwnx_hw, ipc_buf);
+-#ifdef CONFIG_FILTER_TCP_ACK
+-	filter_rx_tcp_ack(rwnx_hw,skb->data, cpu_to_le16(skb->len));
+-#endif
++	/* (monitor frames are radiotap + 802.11, not Ethernet: nothing for the
++	 * TCP-ACK filter to look at) */
+     netif_receive_skb(skb);
+ 
+     /* Allocate and push a new buffer to fw to replace this one */
+@@ -1787,37 +1800,61 @@
+ 	struct iphdr *iphead = (struct iphdr *)(skb->data);
+ 	struct udphdr *udph;
+ 	struct DHCPInfo *dhcph;
++	unsigned int avail = skb_headlen(skb);	/* bytes we may look at */
++	unsigned int ihl, fixed, length, offset = 0;
++	u8 *option;
++
++	/* Everything here comes from the network: every header is checked
++	 * against what the buffer holds before it is read. */
++	if (skb->protocol != htons(ETH_P_IP) || avail < sizeof(struct iphdr))
++		return;
++	if (iphead->protocol != IPPROTO_UDP)
++		return;
++	ihl = iphead->ihl << 2;
++	fixed = ihl + sizeof(struct udphdr) + offsetof(struct DHCPInfo, options);
++	if (ihl < sizeof(struct iphdr) || avail < fixed)
++		return;
+ 
+-	if (skb->protocol == htons(ETH_P_IP)) { // IP
+-		if (iphead->protocol == IPPROTO_UDP) { // UDP
+-			udph = (struct udphdr *)((u8 *)iphead + (iphead->ihl << 2));
+-			if ((udph->source == __constant_htons(SERVER_PORT))
+-				&& (udph->dest == __constant_htons(CLIENT_PORT))) { // DHCP offset/ack
+-				dhcph =	(struct DHCPInfo *)((u8 *)udph + sizeof(struct udphdr));
+-				if (dhcph->cookie == htonl(DHCP_MAGIC) && dhcph->op == 2 &&
+-					!memcmp(dhcph->chaddr, rwnx_vif->ndev->dev_addr, 6)) { // match magic word
+-					u32 length = ntohs(udph->len) - sizeof(struct udphdr) - offsetof(struct DHCPInfo, options);
+-					u16 offset = 0;
+-					u8 *option = dhcph->options;
+-					while (option[offset] != DHCP_OPTION_END && offset < length) {
+-						if (option[offset] == DHCP_OPTION_MESSAGE_TYPE) {
+-							if (option[offset+2] == DHCP_ACK) {
+-								dhcped = 1;
+-								AICWFDBG(LOGINFO, "paired=%x, should=%x\n", rwnx_vif->sta.paired_cipher_type, WLAN_CIPHER_SUITE_CCMP);
+-								if (rwnx_vif->sta.paired_cipher_type == WLAN_CIPHER_SUITE_CCMP || \
+-									rwnx_vif->sta.paired_cipher_type == WLAN_CIPHER_SUITE_AES_CMAC || \
+-									((rwnx_vif->sta.group_cipher_type == 0xff) && \
+-									 (rwnx_vif->sta.paired_cipher_type == 0xff)))
+-									rwnx_send_arpoffload_en_req(rwnx_vif->rwnx_hw, rwnx_vif, dhcph->yiaddr, 1);
+-								else
+-									rwnx_send_arpoffload_en_req(rwnx_vif->rwnx_hw, rwnx_vif, dhcph->yiaddr, 0);
+-							 }
+-						}
+-						offset += 2 + option[offset+1];
+-					}
+-				}
++	udph = (struct udphdr *)((u8 *)iphead + ihl);
++	if ((udph->source != __constant_htons(SERVER_PORT))
++		|| (udph->dest != __constant_htons(CLIENT_PORT)))
++		return;	// not a DHCP offer/ack
++
++	dhcph =	(struct DHCPInfo *)((u8 *)udph + sizeof(struct udphdr));
++	if (dhcph->cookie != htonl(DHCP_MAGIC) || dhcph->op != 2 ||
++		memcmp(dhcph->chaddr, rwnx_vif->ndev->dev_addr, 6))
++		return;
++
++	/* options: what the UDP length announces, but never past the buffer */
++	length = ntohs(udph->len);
++	if (length < sizeof(struct udphdr) + offsetof(struct DHCPInfo, options))
++		return;
++	length -= sizeof(struct udphdr) + offsetof(struct DHCPInfo, options);
++	if (length > avail - fixed)
++		length = avail - fixed;
++	option = dhcph->options;
++
++	while (offset < length && option[offset] != DHCP_OPTION_END) {
++		if (option[offset] == 0) {	/* pad: one byte, no length */
++			offset++;
++			continue;
++		}
++		if (offset + 1 >= length)
++			break;
++		if (option[offset] == DHCP_OPTION_MESSAGE_TYPE) {
++			if (offset + 2 < length && option[offset+2] == DHCP_ACK) {
++				dhcped = 1;
++				AICWFDBG(LOGINFO, "paired=%x, should=%x\n", rwnx_vif->sta.paired_cipher_type, WLAN_CIPHER_SUITE_CCMP);
++				if (rwnx_vif->sta.paired_cipher_type == WLAN_CIPHER_SUITE_CCMP || \
++					rwnx_vif->sta.paired_cipher_type == WLAN_CIPHER_SUITE_AES_CMAC || \
++					((rwnx_vif->sta.group_cipher_type == 0xff) && \
++					 (rwnx_vif->sta.paired_cipher_type == 0xff)))
++					rwnx_send_arpoffload_en_req(rwnx_vif->rwnx_hw, rwnx_vif, dhcph->yiaddr, 1);
++				else
++					rwnx_send_arpoffload_en_req(rwnx_vif->rwnx_hw, rwnx_vif, dhcph->yiaddr, 0);
+ 			}
+ 		}
++		offset += 2 + option[offset+1];
+ 	}
+ }
+ #endif
+@@ -2017,7 +2054,7 @@
+ 	memset(skb->cb, 0, sizeof(skb->cb));
+ 
+ #ifdef CONFIG_FILTER_TCP_ACK
+-	filter_rx_tcp_ack(rwnx_vif->rwnx_hw,skb->data, cpu_to_le16(skb->len));
++	filter_rx_tcp_ack(rwnx_vif->rwnx_hw, skb_mac_header(skb), skb->len + ETH_HLEN);
+ #endif
+ 
+ #ifdef CONFIG_RX_NETIF_RECV_SKB//AIDEN test
+@@ -2288,7 +2325,14 @@
+ 	}
+ 
+ 	if (reord_need_check(preorder_ctrl, pframe->seq_num)) {
+-		if(pframe->len > 42 && pframe->rx_data[42] == 0x80){//this is rtp package
++		/* Late RTP (real-time media) is useless to the receiver and is
++		 * dropped; everything else that is late is delivered. The test
++		 * used to look at byte 42 only, which for TCP is part of the
++		 * acknowledgement number, so it also threw away TCP segments:
++		 * require IPv4 without options and UDP. */
++		if(pframe->len > 42 && pframe->rx_data[12] == 0x08 && pframe->rx_data[13] == 0x00 &&
++		   pframe->rx_data[14] == 0x45 && pframe->rx_data[23] == IPPROTO_UDP &&
++		   pframe->rx_data[42] == 0x80){//this is rtp package
+ 			if(pframe->seq_num == preorder_ctrl->ind_sn){
+ 				//printk("%s pframe->seq_num1:%d \r\n", __func__, pframe->seq_num);
+ 				reord_single_frame_ind(rx_priv, pframe);//not need to reorder
+@@ -2585,6 +2629,13 @@
+ 		skb_reset_tail_pointer(skb_monitor);
+ 		skb_monitor->len = 0;
+ 
++		/* the length comes from the device */
++		if (frm_len > skb_tailroom(skb_monitor)) {
++			if (skb_monitor != skb)
++				dev_kfree_skb(skb_monitor);
++			dev_kfree_skb(skb);
++			goto end;
++		}
+ 		skb_put(skb_monitor, frm_len);
+ 		if (rwnx_rx_monitor(rwnx_hw, rwnx_vif, skb_monitor, hw_rxhdr, rtap_len))
+ 			dev_kfree_skb(skb_monitor);
+@@ -2726,6 +2777,13 @@
+ #endif
+ 
+ 			pull_len += (hdr_len + 8);
++			/* A frame shorter than its own 802.11 header has nothing for us
++			 * (a null-data frame, or garbage). Going on would index past
++			 * the frame. */
++			if (skb->len < hdr_len) {
++				dev_kfree_skb(skb);
++				goto end;
++			}
+ 
+ 			switch (hw_rxhdr->hwvect.decr_status) {
+ 			case RWNX_RX_HD_DECR_CCMP128:
+@@ -2897,6 +2955,14 @@
+ 							return 0;
+ 						}
+ 						is_frag = 1;
++						if (skb->len < pull_len) {
++							/* too short to hold the LLC header */
++							dev_kfree_skb(skb);
++							dev_kfree_skb(defrag_info->skb);
++							kfree(defrag_info);
++							spin_unlock_bh(&rwnx_hw->defrag_lock);
++							return 0;
++						}
+ 						skb_pull(skb, pull_len);
+ 						skb_push(skb, 14);
+ 						memcpy(skb->data, ra, MAC_ADDR_LEN);
+@@ -2975,7 +3041,7 @@
+ 								spin_unlock_bh(&rwnx_hw->defrag_lock);
+ 								return 0;
+ 							}
+-							dev_kfree_skb(skb);
++							/* skb is freed further down: hw_rxhdr points into it */
+ 
+ 							/* If the timeout already fired, its callback is waiting
+ 							 * for defrag_lock and will free the entry: leave it. */
+@@ -2986,6 +3052,7 @@
+ #endif
+ 							if (!ret) {
+ 								spin_unlock_bh(&rwnx_hw->defrag_lock);
++								dev_kfree_skb(skb);
+ 								return 0;
+ 							}
+ 							skb_tmp = defrag_info->skb;
+@@ -2995,6 +3062,7 @@
+ 
+ 							if (!rwnx_rx_data_skb(rwnx_hw, rwnx_vif, skb_tmp, hw_rxhdr))
+ 								dev_kfree_skb(skb_tmp);
++							dev_kfree_skb(skb);
+ 
+ 							return 0;
+ 						}
+@@ -3002,7 +3070,23 @@
+ 				}
+ 			}
+ 
++			if (!is_frag && frag_num && !hw_rxhdr->flags_need_reord) {
++				/* A later fragment whose first part we do not have (it
++				 * was lost, or timed out): it is not a frame by itself,
++				 * and converting it would deliver garbage. */
++				dev_kfree_skb(skb);
++				goto end;
++			}
+ 			if (!is_frag) {
++				/* skb_pull() refuses to go past the end and returns NULL;
++				 * the skb_push() that follows would then move the start
++				 * back into the descriptor the device wrote in front of
++				 * the frame, and the addresses copied below would
++				 * overwrite its vif/station indices. */
++				if (skb->len < pull_len) {
++					dev_kfree_skb(skb);
++					goto end;
++				}
+ 				skb_pull(skb, pull_len);
+ 				skb_push(skb, 14);
+ 				memcpy(skb->data, ra, MAC_ADDR_LEN);
+@@ -3116,7 +3200,10 @@
+ 					else if (is_qos  && !hw_rxhdr->flags_need_reord) {
+ 						reord_flush_tid((struct aicwf_rx_priv *)rx_priv, skb, tid);
+ 						dev_kfree_skb(skb);
+-					} 
++					} else {
++						/* non-QoS frame that was only re-sent: still ours to free */
++						dev_kfree_skb(skb);
++					}
+ 				}else
+ 					dev_kfree_skb(skb);
+ #else
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_irqs.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_irqs.c
+@@ -272,7 +272,14 @@
+ 					offset = 0;
+ 					mpdu_cnt = hw_rxhdr->hwvect.reserved;
+ 					if(mpdu_cnt > 1) {
+-						skb_new = dev_alloc_skb(mpdu_len);
++						/* The device announces the total length and the
++						 * number of 2 KiB buffers; only what the buffers
++						 * hold is copied, so a length beyond that would
++						 * hand uninitialised heap up the stack. */
++						if (mpdu_len > mpdu_cnt * 2048)
++							skb_new = NULL;
++						else
++							skb_new = dev_alloc_skb(mpdu_len);
+ 						if(skb_new)
+ 							skb_put(skb_new, mpdu_len);
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_tcp_ack.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_tcp_ack.c
+@@ -110,12 +110,14 @@
+ 	for (i = 0; i < TCP_ACK_NUM; i++) {
+ 		drop_msg = NULL;
+ 
+-		write_seqlock_bh(&ack_m->ack_info[i].seqlock);
++		/* wait for a handler that is running: it uses priv, which goes
++		 * away after this. Not under the seqlock, which the handler takes. */
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+-		timer_delete(&ack_m->ack_info[i].timer);
++		timer_delete_sync(&ack_m->ack_info[i].timer);
+ #else
+-		del_timer(&ack_m->ack_info[i].timer);
++		del_timer_sync(&ack_m->ack_info[i].timer);
+ #endif
++		write_seqlock_bh(&ack_m->ack_info[i].seqlock);
+ 		drop_msg = ack_m->ack_info[i].msgbuf;
+ 		ack_m->ack_info[i].msgbuf = NULL;
+ 		write_sequnlock_bh(&ack_m->ack_info[i].seqlock);
+@@ -129,7 +131,8 @@
+ 	}
+ }
+ 
+-int tcp_check_quick_ack(unsigned char *buf,
++/* @plen: number of bytes at @buf. Nothing beyond it is looked at. */
++static int tcp_check_quick_ack(unsigned char *buf, unsigned int plen,
+ 				      struct tcp_ack_msg *msg)
+ {
+ 	int ip_hdr_len;
+@@ -138,6 +141,8 @@
+ 	struct iphdr *iphdr;
+ 	struct tcphdr *tcphdr;
+ 
++	if (plen < sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct tcphdr))
++		return 0;
+ 	ethhdr = (struct ethhdr *)buf;
+ 	if (ethhdr->h_proto != htons(ETH_P_IP))
+ 		return 0;
+@@ -145,6 +150,9 @@
+ 	if (iphdr->version != 4 || iphdr->protocol != IPPROTO_TCP)
+ 		return 0;
+ 	ip_hdr_len = iphdr->ihl * 4;
++	if (ip_hdr_len < (int)sizeof(struct iphdr) ||
++	    plen < sizeof(struct ethhdr) + ip_hdr_len + sizeof(struct tcphdr))
++		return 0;
+ 	temp = (unsigned char *)(iphdr) + ip_hdr_len;
+ 	tcphdr = (struct tcphdr *)temp;
+ 	/* TCP_FLAG_ACK */
+@@ -171,7 +179,10 @@
+ 	int len = tcphdr->doff * 4;
+ 	unsigned char *ptr;
+ 
+-	if(tcp_tot_len > len) {
++	if (len < (int)sizeof(struct tcphdr) || tcp_tot_len < len) {
++		/* header length field is nonsense: leave the segment alone */
++		drop = 0;
++	} else if(tcp_tot_len > len) {
+ 		drop = 0;
+ 	} else {
+ 		len -= sizeof(struct tcphdr);
+@@ -181,25 +192,28 @@
+ 			int opcode = *ptr++;
+ 			int opsize;
+ 
++			/* "break" inside this switch only leaves the switch: end of
++			 * list and malformed options have to end the loop itself,
++			 * or it walks on past the header. */
++			if (opcode == TCPOPT_EOL)
++				return drop;
+ 			switch (opcode) {
+-			case TCPOPT_EOL:
+-				break;
+ 			case TCPOPT_NOP:
+ 				len--;
+ 				continue;
+ 			default:
++				if (len < 2)
++					return 2;
+ 				opsize = *ptr++;
+-				if (opsize < 2)
+-					break;
+-				if (opsize > len)
+-					break;
++				if (opsize < 2 || opsize > len)
++					return 2;	/* malformed: do not filter it */
+ 
+ 				switch (opcode) {
+ 				/* TODO: Add other ignore opt */
+ 				case TCPOPT_TIMESTAMP:
+ 					break;
+ 				case TCPOPT_WINDOW:
+-					if (*ptr < 15)
++					if (opsize >= 3 && *ptr < 15)
+ 						*win_scale = (1 << (*ptr));
+ 					//printk("%d\n",*win_scale);
+ 					break;
+@@ -222,7 +236,7 @@
+  *	2 for other ack whith more info
+  */
+ 
+-int tcp_check_ack(unsigned char *buf,
++static int tcp_check_ack(unsigned char *buf, unsigned int plen,
+ 				struct tcp_ack_msg *msg,
+ 				unsigned short *win_scale)
+ {
+@@ -234,6 +248,8 @@
+ 	struct iphdr *iphdr;
+ 	struct tcphdr *tcphdr;
+ 
++	if (plen < sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct tcphdr))
++		return 0;
+ 	ethhdr =(struct ethhdr *)buf;
+ 	if (ethhdr->h_proto != htons(ETH_P_IP))
+ 		return 0;
+@@ -243,8 +259,14 @@
+ 		return 0;
+ 
+ 	ip_hdr_len = iphdr->ihl * 4;
++	if (ip_hdr_len < (int)sizeof(struct iphdr) ||
++	    plen < sizeof(struct ethhdr) + ip_hdr_len + sizeof(struct tcphdr))
++		return 0;
+ 	temp = (unsigned char *)(iphdr) + ip_hdr_len;
+ 	tcphdr = (struct tcphdr *)temp;
++	/* the options are parsed below: the whole TCP header has to be here */
++	if (plen < sizeof(struct ethhdr) + ip_hdr_len + tcphdr->doff * 4)
++		return 0;
+ 	/* TCP_FLAG_ACK */
+ 	if (!(temp[13] & 0x10))
+ 		return 0;
+@@ -559,7 +581,7 @@
+ 		return;
+ 
+ 	if ((plen > MAX_TCP_ACK) ||
+-	    !tcp_check_quick_ack(buf, &ack_msg))
++	    !tcp_check_quick_ack(buf, plen, &ack_msg))
+ 		return;
+ 
+ 	index = tcp_ack_match(ack_m, &ack_msg);
+@@ -588,7 +610,7 @@
+ 	struct tcp_ack_manage *ack_m = &priv->ack_m;
+ 
+ 	tcp_ack_update(ack_m);
+-	drop = tcp_check_ack(buf, &ack_msg, &win_scale);
++	drop = tcp_check_ack(buf, plen, &ack_msg, &win_scale);
+ 	//printk("drop:%d win_scale:%d",drop,win_scale);
+ 	if (!drop && (0 == win_scale))
+ 		return 0;
+@@ -608,8 +630,13 @@
+ 			if ((win_scale!=0) && (win < (ack_m->ack_winsize * SIZE_KB)))
+ 			{	
+ 				drop = 2;
+-				printk("%d %d %d",win_scale,win,(ack_m->ack_winsize * SIZE_KB));
+ 			}
++			/* Type 2: an ACK that carries more than the acknowledgement
++			 * (SACK blocks or options we do not know). Holding those
++			 * back or replacing them by a later one slows down loss
++			 * recovery, so they are sent as they are. */
++			if (drop == 2)
++				goto out;
+ 			ret = tcp_ack_handle_new(msgbuf, ack_m, ack_info,
+ 						&ack_msg, drop);
+ 		}
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.c
+@@ -1442,7 +1442,7 @@
+ 	struct rwnx_txq *txq;
+ 	u8 tid;
+ #ifdef CONFIG_FILTER_TCP_ACK
+-	struct msg_buf *msgbuf;
++	struct msg_buf *msgbuf = NULL;
+ #endif
+ 	struct rwnx_vif *temp_vif;
+ 
+@@ -2342,9 +2342,14 @@
+ void rwnx_txq_credit_update(struct rwnx_hw *rwnx_hw, int sta_idx, u8 tid,
+ 							s8 update)
+ {
+-	struct rwnx_sta *sta = &rwnx_hw->sta_table[sta_idx];
++	struct rwnx_sta *sta;
+ 	struct rwnx_txq *txq;
+ 
++	/* both come straight from a firmware indication */
++	if (sta_idx < 0 || sta_idx >= ARRAY_SIZE(rwnx_hw->sta_table) || tid >= NX_NB_TXQ_PER_STA)
++		return;
++	sta = &rwnx_hw->sta_table[sta_idx];
++
+ 	txq = rwnx_txq_sta_get(sta, tid, rwnx_hw);
+ 
+ 	spin_lock(&rwnx_hw->tx_lock);
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_radar.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_radar.c
+@@ -1573,6 +1573,11 @@
+ 
+ void rwnx_radar_detection_deinit(struct rwnx_radar *radar)
+ {
++    /* set up by rwnx_radar_detection_init(); both use the detectors freed below */
++    if (radar->detection_work.func)
++        cancel_work_sync(&radar->detection_work);
++    if (radar->cac_work.work.func)
++        cancel_delayed_work_sync(&radar->cac_work);
+     if (radar->dpd[RWNX_RADAR_RIU]) {
+         dfs_pattern_detector_exit(radar->dpd[RWNX_RADAR_RIU]);
+         radar->dpd[RWNX_RADAR_RIU] = NULL;
