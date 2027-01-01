@@ -103,6 +103,8 @@ in `src/USB/driver_fw/drivers/aic8800`). Two things to know:
 Other scripts in `combo/`:
 
 - `reload.sh` — reload both modules and print status and kernel log.
+- `bt-claim.sh` — make `aic_btusb` (not the generic `btusb`) drive the
+  card's Bluetooth function.
 - `diag.sh` — print versions, devices, module parameters and the kernel log
   since the driver was loaded; attach its output to bug reports.
 - `uninstall.sh` — remove the package (and reinstall a Radxa
@@ -139,14 +141,26 @@ x86-64, Secure Boot off.
 | Modules signed by DKMS | works |
 | Boot with Secure Boot enabled and the key enrolled | not tested |
 | Suspend/resume | **does not work reliably**: the test machine did not come back from an idle suspend (see the issue tracker) |
-| Bluetooth audio (A2DP/HFP), pairing | not tested |
+| Bluetooth pairing, A2DP playback (SBC) to a headset | works |
+| Bluetooth HFP/HSP with CVSD (headset microphone and playback) | works with `aic_btusb`; fails with the generic `btusb` (every SCO frame is rejected) |
+| Bluetooth HFP with mSBC (wideband speech) | not available, also with `enable_wbs=1` |
 | AP, P2P and monitor mode | not tested |
 | Kernel 7.2 and 7.3 (7.2.12, 7.3.11) | works |
 | Module reload, and sysfs unbind/bind without reload | works |
 | USB dongles | builds (7.2, 7.3); not run |
 
-Throughput on the test machine is about 290 Mbit/s of TCP download on an
-80 MHz HE link (1 spatial stream, PHY rate 450-480 Mbit/s).
+Throughput on the test machine is 230-300 Mbit/s of TCP download on an
+80 MHz HE link (1 spatial stream, PHY rate 450-480 Mbit/s), and 170-260
+Mbit/s while an A2DP stream is playing.
+
+### Which driver has the Bluetooth function
+
+The kernel's generic `btusb` driver matches the card's Bluetooth function
+too, and the driver that was registered first gets it. With `btusb` the
+controller works for most things, but SCO audio (headset profile) does not.
+`install.sh` therefore loads `aic_btusb` first and installs a udev rule that
+hands the interface over if `btusb` got it anyway. `sudo ./diag.sh` shows
+which driver has it, and `sudo ./bt-claim.sh` moves it to `aic_btusb`.
 
 The SDIO variant of the driver is not changed by this fork.
 

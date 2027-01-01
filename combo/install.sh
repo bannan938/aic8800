@@ -58,8 +58,12 @@ reload_modules() {
 	# The module is called aic8800D80_fdrv internally, whatever the file name.
 	rmmod aic8800D80_fdrv 2>/dev/null
 	sleep 2
-	modprobe aic8800D80_fdrv_pcie || return 1
+	# aic_btusb first: the Bluetooth function only appears once the Wi-Fi
+	# driver has started the firmware, and it should find aic_btusb waiting.
 	modprobe aic_btusb 2>/dev/null
+	modprobe aic8800D80_fdrv_pcie || return 1
+	sleep 3
+	"$HERE/bt-claim.sh" 2>/dev/null
 	return 0
 }
 rollback() {
@@ -155,6 +159,12 @@ cat > /etc/udev/rules.d/70-$PKG.rules <<'EOC'
 # AIC8800D80 PCIe combo card: keep the Bluetooth USB function awake.
 ACTION=="add|bind", SUBSYSTEM=="usb", ATTR{idVendor}=="a69c", ATTR{idProduct}=="8d85", TEST=="power/control", ATTR{power/control}="on"
 
+# The generic btusb driver matches the card's Bluetooth function as well, and
+# whichever of the two drivers was registered first gets it. With btusb the
+# controller comes up, but SCO audio (HFP) does not work. If btusb won, hand
+# the interface over to aic_btusb.
+ACTION=="bind", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", DRIVER=="btusb", ATTRS{idVendor}=="a69c", ATTRS{idProduct}=="8d85", ATTR{bInterfaceNumber}=="00", RUN+="/bin/sh -c '/sbin/modprobe aic_btusb; echo %k > /sys/bus/usb/drivers/btusb/unbind; echo %k > /sys/bus/usb/drivers/aic_btusb/bind'"
+
 # AIC8800 USB dongles first show up as a small USB disk holding the Windows
 # driver. Ejecting that disk makes them come back as the network device.
 ACTION=="add", KERNEL=="sd*", ATTRS{idVendor}=="a69c", ATTRS{idProduct}=="572[0-9a-f]", RUN+="/usr/bin/eject /dev/%k"
@@ -162,7 +172,7 @@ EOC
 [ -x /usr/bin/eject ] || echo "Note: /usr/bin/eject is missing; USB dongles that start in disk mode will not switch (install 'eject')."
 udevadm control --reload 2>/dev/null
 mkdir -p /etc/modules-load.d
-printf 'aic8800D80_fdrv_pcie\naic_btusb\n' > /etc/modules-load.d/$PKG.conf
+printf 'aic_btusb\naic8800D80_fdrv_pcie\n' > /etc/modules-load.d/$PKG.conf
 
 # 6. Reload and check Wi-Fi.
 if [ "$RELOAD" = 1 ]; then

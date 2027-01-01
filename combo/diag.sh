@@ -21,6 +21,10 @@ lsusb -d a69c: 2>/dev/null
 lsusb -d 368b: 2>/dev/null
 echo "loaded: $(lsmod | awk '/^aic/ {printf "%s ", $1}')"
 echo "bluetooth: $(ls /sys/class/bluetooth 2>/dev/null | tr '\n' ' ')"
+for i in /sys/bus/usb/devices/*:1.0; do
+	d="$(dirname "$(readlink -f "$i")")"
+	[ "$(cat "$d/idProduct" 2>/dev/null)" = 8d85 ] && echo "bluetooth function driven by: $(basename "$(readlink "$i/driver" 2>/dev/null)")"
+done
 nmcli -t -f DEVICE,TYPE,STATE dev 2>/dev/null | grep wifi
 for w in /sys/class/net/*/wireless; do
 	[ -d "$w" ] || continue
