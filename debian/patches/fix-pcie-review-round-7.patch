@@ -1,0 +1,380 @@
+Description: PCIe: bounded memory-safety and correctness fixes (review round 7)
+ Memory safety:
+ * aicwf_set_cmd_tx(): a message that does not fit the command buffer is
+   refused instead of copied past its end.
+ * rwnx_send_scanu_req(): two error paths leaked the request, and every
+   error was reported as ENOMEM.
+ * rwnx_send_add_if(): message leaked on the AP_VLAN error path.
+ * rwnx_rxdataind_aicwf(): received frames that are neither for the stack
+   nor for an open monitor interface, and data frames on interface types
+   without a receive path, were never freed; a frame flagged monitor and
+   upload kept the device's length.
+ * get_station: MCS, guard interval, RU size and bandwidth values from the
+   device that cfg80211 does not know are no longer passed on (they made
+   its bitrate calculation WARN).
+ * cmd_mgr_llind(): spin_lock_bh() was paired with spin_unlock().
+ * A firmware disconnect indication naming an AP interface hit BUG(); reading
+   the last_rx debugfs file hit BUG_ON() on an unknown legacy rate.
+ Behaviour:
+ * disconnect: the DISCONNECTING state is undone when the request never left
+   the driver (ENOMEM, EPIPE); it blocked every later connect.
+ * del_key only asks the firmware to delete a key that add_key installed
+   (hardware index 0 is a valid index and was deleted for empty slots).
+ * add_key no longer reverses an SMS4 key in the caller's buffer; a WEP
+   shared key that cannot be installed fails the connect.
+ * The per-management-frame "done=..." message is a debug message.
+Author: bannan938 <127300889+bannan938@users.noreply.github.com>
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_cmds.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_cmds.c
+@@ -353,7 +353,7 @@
+ 		kfree(next->a2e_msg);
+ 	#endif
+ 	}
+-	spin_unlock(&cmd_mgr->lock);
++	spin_unlock_bh(&cmd_mgr->lock);
+ 
+ 	return 0;
+ }
+@@ -659,6 +659,12 @@
+ 	bus = pciedev->bus_if;
+ #endif
+ 
++	/* 8 bytes of bus header and dummy word go in front of the message */
++	if (len > CMD_BUF_MAX - 8) {
++		printk(KERN_ERR "aic8800: message %d too long (%u), not sent\n", msg->id, len);
++		return;
++	}
++
+ 	spin_lock_bh(&pciedev->txmsg_lock);
+ 	buffer = bus->cmd_buf;
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_debugfs.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_debugfs.c
+@@ -2045,6 +2045,7 @@
+ 	char hist[] = "##################################################";
+ 	int hist_len = sizeof(hist) - 1;
+ 	u8 nrx;
++	bool rate_valid = true;
+ 
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
+@@ -2117,12 +2118,17 @@
+ 		nss = last_rx->ht.mcs / 8;;
+ 		gi = last_rx->ht.short_gi;
+ 	} else {
+-		BUG_ON((mcs = legrates_lut[last_rx->leg_rate].idx) == -1);
++		/* leg_rate comes from the device, not every value is a rate */
++		rate_valid = legrates_lut[last_rx->leg_rate].idx >= 0;
++		mcs = rate_valid ? legrates_lut[last_rx->leg_rate].idx : 0;
+ 		nss = 0;
+ 		gi = 0;
+ 	}
+ 
+-	len += print_rate(&buf[len], bufsz - len, fmt, nss, mcs, bw, gi, pre, NULL);
++	if (rate_valid)
++		len += print_rate(&buf[len], bufsz - len, fmt, nss, mcs, bw, gi, pre, NULL);
++	else
++		len += scnprintf(&buf[len], bufsz - len, "%-23s", "invalid");
+ 
+ 	/* flags for HT/VHT/HE */
+ 	if (fmt >= FORMATMOD_HE_SU) {
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_defs.h
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_defs.h
+@@ -260,9 +260,11 @@
+  * struct rwnx_key - Key information
+  *
+  * @hw_idx: Idx of the key from hardware point of view
++ * @installed: hw_idx names a key that add_key installed (0 is a valid index)
+  */
+ struct rwnx_key {
+ 	u8 hw_idx;
++	bool installed;
+ };
+ 
+ /**
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -2609,6 +2609,8 @@
+ 	u8_l cipher = 0;
+ 	struct rwnx_sta *sta = NULL;
+ 	struct rwnx_key *rwnx_key;
++	u8 *key = (u8 *)params->key;
++	u8 wpi_key[WPI_KEY_LEN] = {0};
+ 
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
+@@ -2663,8 +2665,10 @@
+ 		break;
+ 	case WLAN_CIPHER_SUITE_SMS4:
+ 	{
+-		// Need to reverse key order
+-		u8 tmp, *key = (u8 *)params->key;
++		// Need to reverse key order, in a copy: params->key belongs to cfg80211
++		u8 tmp;
++		memcpy(wpi_key, params->key, min_t(int, params->key_len, WPI_KEY_LEN));
++		key = wpi_key;
+ 		cipher = MAC_CIPHER_WPI_SMS4;
+ 		for (i = 0; i < WPI_SUBKEY_LEN/2; i++) {
+ 			tmp = key[i];
+@@ -2685,7 +2689,7 @@
+ 	key_flag = false;
+ 	error = rwnx_send_key_add(rwnx_hw, vif->vif_index,
+ 				(sta ? sta->sta_idx : 0xFF), pairwise,
+-				(u8 *)params->key, params->key_len,
++				key, params->key_len,
+ 				key_index, cipher, &key_add_cfm);
+ 	if (error)
+ 		return error;
+@@ -2697,6 +2701,7 @@
+ 
+ 	/* Save the index retrieved from LMAC */
+ 	rwnx_key->hw_idx = key_add_cfm.hw_key_idx;
++	rwnx_key->installed = true;
+ 
+ 	return 0;
+ }
+@@ -2781,9 +2786,15 @@
+ 			vif->sta.group_cipher_type = 0xff;
+ 	}
+ 
++	/* user space also deletes keys it never added; hw_idx is 0 then, which
++	 * may be the index of another key */
++	if (!rwnx_key->installed)
++		return 0;
++
+ 	error = rwnx_send_key_del(rwnx_hw, rwnx_key->hw_idx);
+ 
+ 	rwnx_key->hw_idx = 0;
++	rwnx_key->installed = false;
+ 	return error;
+ }
+ 
+@@ -2889,7 +2900,7 @@
+ 		key_params.key_len = sme->key_len;
+ 		key_params.seq_len = 0;
+ 		key_params.cipher = sme->crypto.cipher_group;
+-		rwnx_cfg80211_add_key(wiphy,
++		error = rwnx_cfg80211_add_key(wiphy,
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+ 		                      &rwnx_vif->wdev,
+ #else
+@@ -2903,6 +2914,10 @@
+ #else
+ 		sme->key_idx, false, NULL, &key_params);
+ #endif
++		if (error) {
++			atomic_set(&rwnx_vif->drv_conn_state, (int)RWNX_DRV_STATUS_DISCONNECTED);
++			return error;
++		}
+ 	}
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0) || defined(CONFIG_WPA3_FOR_OLD_KERNEL)
+ 	else if ((sme->auth_type == NL80211_AUTHTYPE_SAE) &&
+@@ -2961,6 +2976,7 @@
+ {
+ 	struct rwnx_hw *rwnx_hw = wiphy_priv(wiphy);
+ 	struct rwnx_vif *rwnx_vif = netdev_priv(dev);
++	int error;
+ 
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
+@@ -2987,7 +3003,14 @@
+ #endif
+ 		atomic_set(&rwnx_vif->drv_conn_state, RWNX_DRV_STATUS_DISCONNECTING);
+ 		key_flag = true;
+-		return rwnx_send_sm_disconnect_req(rwnx_hw, rwnx_vif, reason_code);
++		error = rwnx_send_sm_disconnect_req(rwnx_hw, rwnx_vif, reason_code);
++		/* These two mean the request never left the driver, so no
++		 * indication will end the DISCONNECTING state. After any other
++		 * error (timeout) it may still come. */
++		if (error == -ENOMEM || error == -EPIPE)
++			atomic_cmpxchg(&rwnx_vif->drv_conn_state, RWNX_DRV_STATUS_DISCONNECTING,
++				       RWNX_DRV_STATUS_CONNECTED);
++		return error;
+ 	case RWNX_DRV_STATUS_CONNECTING:
+ 		/* Abort the attempt in the firmware too. Without this it keeps
+ 		 * going and later reports a connection cfg80211 no longer
+@@ -3107,6 +3130,7 @@
+ #endif
+ 		sta->acm = 0;
+ 		sta->key.hw_idx = 0;
++		sta->key.installed = false;
+ #ifdef CONFIG_DYNAMIC_PERPWR
+ 		sta->rssi_save = 0;
+ 		sta->per_pwrloss = 0;
+@@ -5139,6 +5163,9 @@
+ 		if (rate_info->giAndPreTypeTx & 1)
+ 			sinfo->txrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+ 		sinfo->txrate.mcs = rate_info->mcsIndexTx;
++		/* cfg80211 WARNs on MCS and GI values it does not know */
++		if (sinfo->txrate.mcs > 31)
++			tx_rate_known = false;
+ 		break;
+ 	case FORMATMOD_VHT:
+ 		sinfo->txrate.flags = RATE_INFO_FLAGS_VHT_MCS;
+@@ -5146,6 +5173,8 @@
+ 			sinfo->txrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+ 		sinfo->txrate.mcs = tx_mcs->vht.mcs;
+ 		tx_nss = tx_mcs->vht.nss + 1;
++		if (sinfo->txrate.mcs > 11)
++			tx_rate_known = false;
+ 		break;
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
+ 	case FORMATMOD_HE_MU:
+@@ -5154,6 +5183,8 @@
+ 		sinfo->txrate.flags = RATE_INFO_FLAGS_HE_MCS;
+ 		sinfo->txrate.mcs = tx_mcs->he.mcs;
+ 		tx_nss = tx_mcs->he.nss + 1;
++		if (sinfo->txrate.mcs > 13)
++			tx_rate_known = false;
+ 		/* 0.8, 1.6, 3.2 us, in the order of enum nl80211_he_gi */
+ 		if (rate_info->giAndPreTypeTx <= NL80211_RATE_INFO_HE_GI_3_2)
+ 			sinfo->txrate.he_gi = rate_info->giAndPreTypeTx;
+@@ -5226,6 +5257,9 @@
+ 	default:
+ 	#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
+ 		sinfo->rxrate.bw = RATE_INFO_BW_HE_RU;
++		/* cfg80211 WARNs on this width for a format without RUs */
++		if (rx_vect1->format_mod != FORMATMOD_HE_MU)
++			rx_rate_known = false;
+ 	#else
+ 		sinfo->rxrate.bw = RATE_INFO_BW_20;
+ 	#endif
+@@ -5245,6 +5279,8 @@
+ 		if (rx_vect1->ht.short_gi)
+ 			sinfo->rxrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+ 		sinfo->rxrate.mcs = rx_vect1->ht.mcs;
++		if (sinfo->rxrate.mcs > 31)
++			rx_rate_known = false;
+ 		break;
+ 	case FORMATMOD_VHT:
+ 		sinfo->rxrate.flags = RATE_INFO_FLAGS_VHT_MCS;
+@@ -5252,16 +5288,22 @@
+ 			sinfo->rxrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+ 		sinfo->rxrate.mcs = rx_vect1->vht.mcs;
+ 		sinfo->rxrate.nss = rx_vect1->vht.nss + 1;
++		if (sinfo->rxrate.mcs > 11)
++			rx_rate_known = false;
+ 		break;
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
+ 	case FORMATMOD_HE_MU:
+-		sinfo->rxrate.he_ru_alloc = rx_vect1->he.ru_size;
++		if (rx_vect1->he.ru_size <= NL80211_RATE_INFO_HE_RU_ALLOC_2x996)
++			sinfo->rxrate.he_ru_alloc = rx_vect1->he.ru_size;
+ 	case FORMATMOD_HE_SU:
+ 	case FORMATMOD_HE_ER:
+ 		sinfo->rxrate.flags = RATE_INFO_FLAGS_HE_MCS;
+ 		sinfo->rxrate.mcs = rx_vect1->he.mcs;
+ 		sinfo->rxrate.nss = rx_vect1->he.nss + 1;
+-		sinfo->rxrate.he_gi = rx_vect1->he.gi_type;
++		if (sinfo->rxrate.mcs > 13)
++			rx_rate_known = false;
++		if (rx_vect1->he.gi_type <= NL80211_RATE_INFO_HE_GI_3_2)
++			sinfo->rxrate.he_gi = rx_vect1->he.gi_type;
+ 		sinfo->rxrate.he_dcm = rx_vect1->he.dcm;
+ 		break;
+ #else
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_rx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_rx.c
+@@ -1025,6 +1025,12 @@
+ 		return 0;
+ 	}
+ 
++	/* The vif index comes from the firmware. sta.ap shares its memory with
++	 * the AP state, so nothing below may run for an AP interface. */
++	if (WARN_ON_ONCE((rwnx_vif->wdev.iftype == NL80211_IFTYPE_AP) ||
++			 (rwnx_vif->wdev.iftype == NL80211_IFTYPE_P2P_GO)))
++		return 0;
++
+ #ifdef CONFIG_RWNX_DEBUGFS
+ 	rwnx_dbgfs_unregister_rc_stat(rwnx_hw, rwnx_vif->sta.ap);
+ #endif
+@@ -1079,8 +1085,6 @@
+ 			}
+ 		}
+ 		spin_unlock_bh(&rx_priv->stas_reord_lock);
+-	} else if ((rwnx_vif->wdev.iftype == NL80211_IFTYPE_AP) || (rwnx_vif->wdev.iftype == NL80211_IFTYPE_P2P_GO)) {
+-		BUG();//should be not here: del_sta function
+ 	}
+ #endif
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_tx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_tx.c
+@@ -633,6 +633,7 @@
+ 		add_if_req_param->type = MM_MESH_POINT;
+ 		break;
+ 	case NL80211_IFTYPE_AP_VLAN:
++		rwnx_msg_free(rwnx_hw, add_if_req_param);
+ 		return -1;
+ 	case NL80211_IFTYPE_MONITOR:
+ 		add_if_req_param->type = MM_MONITOR;
+@@ -3030,12 +3031,15 @@
+ 				   goto error;
+ 
+ 				if (add_if_cfm.status != 0) {
+-					return -EIO;
++					err = -EIO;
++					goto error;
+ 				}
+ 
+ 				/* the index comes from the firmware and is used on vif_table[] */
+-				if (add_if_cfm.inst_nbr >= NX_VIRT_DEV_MAX)
+-					return -EIO;
++				if (add_if_cfm.inst_nbr >= NX_VIRT_DEV_MAX) {
++					err = -EIO;
++					goto error;
++				}
+ 
+ 				/* Save the index retrieved from LMAC */
+ 				spin_lock_bh(&rwnx_hw->cb_lock);
+@@ -3112,7 +3116,7 @@
+ 		rwnx_msg_free(rwnx_hw, req);
+ 	if (ie_req != NULL)
+ 		rwnx_msg_free(rwnx_hw, ie_req);
+-	return -ENOMEM;
++	return err;
+ }
+ 
+ int rwnx_send_scanu_cancel_req(struct rwnx_hw *rwnx_hw, struct scan_cancel_cfm *cfm)
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.c
+@@ -2658,6 +2658,8 @@
+ 			}
+ 		} else {
+ 			skb->data = (void *)hw_rxhdr;
++			/* the frame is processed further: undo the device's length too */
++			skb->len = skb_tail_pointer(skb) - skb->data;
+ 
+ 			wiphy_err(rwnx_hw->wiphy, "RX status %d is invalid when MON_DATA is disabled\n", status);
+ 			goto check_len_update;
+@@ -3281,12 +3283,18 @@
+ 				if (!rwnx_rx_data_skb(rwnx_hw, rwnx_vif, skb, hw_rxhdr))
+ 					dev_kfree_skb(skb);
+ #endif
++			} else {
++				/* IBSS, mesh: no receive path */
++				dev_kfree_skb(skb);
+ 			}
+ #else
+ 			if (!rwnx_rx_data_skb(rwnx_hw, rwnx_vif, skb, hw_rxhdr))
+ 				dev_kfree_skb(skb);
+ #endif
+ 		}
++	} else if (!(status & RX_STAT_ALLOC)) {
++		/* neither for the stack nor taken by the monitor path above */
++		dev_kfree_skb(skb);
+ 	}
+ 
+ end:
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.c
+@@ -2214,7 +2214,7 @@
+ 
+ 	/* Update txq and HW queue credits */
+ 	if (sw_txhdr->desc.api.host.flags & TXU_CNTRL_MGMT) {
+-		printk("done=%d retry_required=%d sw_retry_required=%d acknowledged=%d\n",
++		AICWFDBG(LOGDEBUG, "done=%d retry_required=%d sw_retry_required=%d acknowledged=%d\n",
+ 					 rwnx_txst.tx_done, rwnx_txst.retry_required,
+ 					 rwnx_txst.sw_retry_required, rwnx_txst.acknowledged);
+ #ifdef CREATE_TRACE_POINTS

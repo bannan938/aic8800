@@ -60,3 +60,5 @@ fix-pcie-regulatory-kernel-domain.patch
 fix-pcie-powersave-cfg80211-datapath-4.patch
 fix-aic_btusb-patch-table-bounds.patch
 fix-set-monitor-channel-backports.patch
+fix-pcie-review-round-7.patch
+fix-aic_btusb-loader-error-paths.patch
