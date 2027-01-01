@@ -1,0 +1,258 @@
+Description: pcie: fix the crash on resume, and teardown ordering
+ - Resume read the firmware state at BAR0 + 0x120000. Only the three-BAR
+   variant of the card maps that; on single-BAR cards (and the D80X2) BAR 0
+   is a 64 KiB window, so this was an access far outside the mapping, in the
+   resume callback of every suspend. Such cards now always restart the
+   firmware on resume.
+ - Before loading over a firmware that may still be running, set up the
+   register windows, halt the CPUs and clear the interrupt sources; the
+   access self-test, which writes patterns into shared memory, comes after
+   the halt.
+ - The confirm of the restore request is delivered by the tasklet, which
+   ignores everything while pci_suspending is set: clear the flag before the
+   request, and also when resume fails.
+ - Resume rebuilt the RX ring without the lock and dereferenced empty slots.
+ - remove(): stop the RX refill thread before the memory it uses is freed.
+ - aicwf_disconnect_inform(): no NULL dereference when the link is already
+   down, no BUG() for AP interfaces.
+ - aicwf_bus_init() reported success when the refill thread could not be
+   started, after freeing the command buffer.
+ - aicwf_pcie_dma()/aicwf_pcie_test_dma(): no uninitialised values for an
+   unknown chip.
+ - Resume also resets the state of a half-received multi-buffer frame,
+   refuses to start the firmware when the patch table could not be written,
+   and a suspend that fails half-way no longer leaves the device ignored.
+ - L1 is disabled through the ASPM core as well as in the link control
+   register, so that it is not switched back on behind the driver.
+ Not tested on hardware: the machine this was developed on does not resume
+ with the previous code, and suspend was not tried again after this change.
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie.c
+@@ -269,7 +269,14 @@
+ }
+ 
+ extern u8 data_cnt;
++void rwnx_rx_state_reset(void);
+ extern int rwnx_plat_bin_fw_upload_2(struct rwnx_hw *rwnx_hw, u32 fw_addr, char *filename);
++void rwnx_plat_fmac_halt(struct rwnx_hw *rwnx_hw);
++void rwnx_plat_fmac_clear(struct rwnx_hw *rwnx_hw);
++#ifdef CONFIG_USB_BT
++void rwnx_plat_bt_halt(struct rwnx_hw *rwnx_hw);
++void rwnx_plat_bt_clear(struct rwnx_hw *rwnx_hw);
++#endif
+ 
+ static int aicwf_sw_resume(void)
+ {
+@@ -297,14 +304,25 @@
+ 	rwnx_hw->ipc_env->txdmadesc_idx = 0; //reset tx idx
+ 	rwnx_hw->ipc_env->txcfm_idx = 0; //reset txcfm idx
+ 
++	/* A slot is empty when its refill failed; the refill thread is not
++	 * frozen during suspend, so keep it out while the ring is rebuilt. */
++	spin_lock_bh(&rwnx_hw->rxbuf_lock);
+ 	for (i = 0; i < IPC_RXBUF_CNT; i++) {
+ 		ipc_buf = &rwnx_hw->rxbufs[i];
++		if (!ipc_buf->addr) {
++			rwnx_hw->ipc_env->shared->host_rxbuf[i].hostid = 0;
++			rwnx_hw->ipc_env->shared->host_rxbuf[i].dma_addr = 0;
++			rwnx_hw->ipc_env->shared->host_rxbuf[i].pattern = 0x0;
++			continue;
++		}
+ 		rwnx_hw->ipc_env->shared->host_rxbuf[i].hostid = RWNX_RXBUFF_HOSTID_GET(ipc_buf);
+ 		rwnx_hw->ipc_env->shared->host_rxbuf[i].dma_addr = ipc_buf->dma_addr;
+ 		rwnx_hw->ipc_env->shared->host_rxbuf[i].pattern = 0x0;
+ 	}
++	spin_unlock_bh(&rwnx_hw->rxbuf_lock);
+ 
+-	data_cnt = 0; // reset rx idx
++	/* data_cnt and the state of a half-received multi-buffer frame */
++	rwnx_rx_state_reset();
+ 	rwnx_hw->rxbuf_idx = 0;
+ 	rwnx_hw->ipc_env->rxbuf_idx = 0;
+ 
+@@ -334,6 +352,23 @@
+ 	};
+ #endif
+ 
++	/* The firmware may still be running (suspend-to-idle, or a suspend
++	 * that kept the slot powered): stop the CPUs and clear the interrupt
++	 * sources before anything else touches the device. The register
++	 * windows have to be set up for that; the access self-test, which
++	 * writes test patterns into the shared memory a running firmware
++	 * uses, comes after the halt. */
++	if(rwnx_hw->pcidev->chip_id == PRODUCT_ID_AIC8800D80X2 || rwnx_hw->pcidev->bar_count == 1)
++		aicwf_pcie_cfg(rwnx_hw->pcidev);
++#ifdef CONFIG_USB_BT
++	rwnx_plat_bt_halt(rwnx_hw);
++#endif
++	rwnx_plat_fmac_halt(rwnx_hw);
++#ifdef CONFIG_USB_BT
++	rwnx_plat_bt_clear(rwnx_hw);
++#endif
++	rwnx_plat_fmac_clear(rwnx_hw);
++
+ 	if(rwnx_hw->pcidev->chip_id == PRODUCT_ID_AIC8800D80X2 || rwnx_hw->pcidev->bar_count == 1) {
+ 		ret = aicwf_pcie_setst(rwnx_hw->pcidev);
+ 		if(ret) {
+@@ -407,9 +442,13 @@
+ 		return ret;
+ 	}
+ 
+-	if(rwnx_hw->pcidev->chip_id == PRODUCT_ID_AIC8800D80)
+-		patch_config(rwnx_hw);
+-	else {
++	if(rwnx_hw->pcidev->chip_id == PRODUCT_ID_AIC8800D80) {
++		/* do not start the firmware on a half-written patch table */
++		if (patch_config(rwnx_hw)) {
++			printk("resume patch config fail\n");
++			return -EIO;
++		}
++	} else {
+ 		// tbd
+ 	}
+ 
+@@ -444,6 +483,11 @@
+ 		}
+ 	}
+ 
++	/* The tasklet ignores the device while pci_suspending is set, so it
++	 * has to be cleared before the firmware is expected to talk to us
++	 * again. (The restore request itself is sent without waiting for a
++	 * confirm.) */
++	rwnx_hw->pci_suspending = 0;
+ #ifdef USE_5G
+ 	ret  = rwnx_send_resume_restore(rwnx_hw, 1, 0, CO_BIT(5), 0, rwnx_vif_param);
+ #else
+@@ -455,7 +499,6 @@
+ 	}
+ 
+ 	msleep(200);
+-	rwnx_hw->pci_suspending = 0;
+ 
+ 	return ret;
+ }
+@@ -515,17 +558,20 @@
+ 		}
+ 		spin_unlock_bh(&rx_priv->stas_reord_lock);
+ 	} else if ((rwnx_vif->wdev.iftype == NL80211_IFTYPE_AP) || (rwnx_vif->wdev.iftype == NL80211_IFTYPE_P2P_GO)) {
+-		BUG();//should be not here: del_sta function
++		/* not expected for an AP (stations are removed by del_sta),
++		 * but no reason to take the machine down during suspend */
++		WARN_ON_ONCE(1);
++		return 0;
+ 	}
+ #endif
+ 
+-	rwnx_txq_sta_deinit(rwnx_hw, rwnx_vif->sta.ap);
+-	rwnx_txq_tdls_vif_deinit(rwnx_vif);
+-	#if 0
+-	rwnx_dbgfs_unregister_rc_stat(rwnx_hw, rwnx_vif->sta.ap);
+-	#endif
+-	rwnx_vif->sta.ap->valid = false;
+-	rwnx_vif->sta.ap = NULL;
++	/* the disconnect indication may have got here first */
++	if (rwnx_vif->sta.ap) {
++		rwnx_txq_sta_deinit(rwnx_hw, rwnx_vif->sta.ap);
++		rwnx_txq_tdls_vif_deinit(rwnx_vif);
++		rwnx_vif->sta.ap->valid = false;
++		rwnx_vif->sta.ap = NULL;
++	}
+ 	rwnx_external_auth_disable(rwnx_vif);
+ 	rwnx_chanctx_unlink(rwnx_vif);
+ 
+@@ -675,6 +721,8 @@
+ 
+ 	if(pciedev->chip_id == PRODUCT_ID_AIC8800D80) {
+ 		//# by G: msg waitlock at L1
++		/* tell the ASPM core as well, or it may turn L1 back on later */
++		pci_disable_link_state(pci_dev, PCIE_LINK_STATE_L1);
+ 		pci_read_config_byte(pci_dev, pci_dev->pcie_cap + PCI_EXP_LNKCTL, &linkctrl);
+ 		if(linkctrl & 0x02){
+ 			linkctrl = linkctrl & ~0x02;
+@@ -866,6 +914,14 @@
+ 
+ 	AICWFDBG(LOGINFO, "%s\n", __func__);
+ 
++	/* The RX refill thread uses rwnx_hw, which the teardown below frees:
++	 * it has to be gone first. */
++	if (bus_if->busrx_thread) {
++		complete_all(&bus_if->busrx_trgg);
++		kthread_stop(bus_if->busrx_thread);
++		bus_if->busrx_thread = NULL;
++	}
++
+ 	/* needs a working bus and command queue, so it comes first */
+ 	aicwf_pcie_wifi_deinit();
+ 
+@@ -975,6 +1031,8 @@
+ 	ret = pci_save_state(pdev);
+ 	if (ret) {
+ 		printk("failed on pci_save_state %d\n", ret);
++		/* the suspend is aborted and resume will not be called */
++		g_rwnx_plat->pcidev->rwnx_hw->pci_suspending = 0;
+ 		return ret;
+ 	}
+ 
+@@ -1016,12 +1074,26 @@
+ 	}
+ #endif
+ 
+-	fw_started = *(volatile u32 *) (g_rwnx_plat->pcidev->pci_bar0_vaddr + 0x120000) == 0x1a2000;
++	/*
++	 * Only the three-BAR variant maps the firmware's memory through BAR 0.
++	 * On single-BAR cards (and the D80X2) BAR 0 is a 64 KiB window, so
++	 * reading at +0x120000 is an access far outside the mapping: the
++	 * machine died right here on every resume. There is no cheap way to
++	 * ask such a card whether its firmware survived, so start it again.
++	 */
++	if (g_rwnx_plat->pcidev->chip_id == PRODUCT_ID_AIC8800D80 &&
++	    g_rwnx_plat->pcidev->bar_count != 1)
++		fw_started = *(volatile u32 *) (g_rwnx_plat->pcidev->pci_bar0_vaddr + 0x120000) == 0x1a2000;
++	else
++		fw_started = false;
+ 
+ 	if(!fw_started) {
+ 		ret = aicwf_resume_access();
+ 		if (ret) {
+ 			printk("resume access fail %d\n", ret);
++			/* do not leave the interface blocked for good: without
++			 * this not even an unload gets through cleanly */
++			rwnx_hw->pci_suspending = 0;
+ 			return ret;
+ 		}
+ 	} else {
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie_api.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie_api.c
+@@ -115,6 +115,10 @@
+     u16 num=0, ctrl, lli_old, lli_tar;
+     u32 aic_map_shrm_addr, aic_map_shrm_dma_off, aic_dma_mps;
+ 
++    /* only these two chips exist; do not go on with stack garbage */
++    if (adev->chip_id != PRODUCT_ID_AIC8800D80 && adev->chip_id != PRODUCT_ID_AIC8800D80X2)
++        return -ENODEV;
++
+     if (adev->chip_id == PRODUCT_ID_AIC8800D80) {
+         aic_map_shrm_addr = AIC_MAP_SHRM_ADDR_AIC8800D80;
+         aic_map_shrm_dma_off = AIC_MAP_SHRM_DMA_OFF_AIC8800D80;
+@@ -262,7 +266,7 @@
+     u32  blen, k;
+     struct device *dev;
+     u32  xref, xdut, ret;
+-    u32 aic_map_shrm_addr;
++    u32 aic_map_shrm_addr = AIC_MAP_SHRM_ADDR_AIC8800D80;
+ 
+     if (adev->chip_id == PRODUCT_ID_AIC8800D80) {
+         aic_map_shrm_addr = AIC_MAP_SHRM_ADDR_AIC8800D80;
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_txrxif.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_txrxif.c
+@@ -122,6 +122,8 @@
+ 
+ #ifdef AICWF_PCIE_SUPPORT
+ 	if (IS_ERR(bus_if->busrx_thread)) {
++		/* report it: the caller would go on with a freed cmd_buf */
++		ret = PTR_ERR(bus_if->busrx_thread);
+ 		bus_if->busrx_thread  = NULL;
+ 		txrx_err("pcie_rxbuf_rep_thread run fail\n");
+ 		goto fail;
