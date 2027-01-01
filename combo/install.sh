@@ -27,6 +27,10 @@ for t in dkms patch make; do
 	command -v $t >/dev/null || { echo "Missing tool: $t"; exit 1; }
 done
 [ -d "/lib/modules/$KVER/build" ] || { echo "Kernel headers for $KVER are not installed."; exit 1; }
+if command -v dpkg >/dev/null && ! dpkg -s linux-headers-amd64 >/dev/null 2>&1 && [ "$(dpkg --print-architecture 2>/dev/null)" = amd64 ]; then
+	echo "Note: the metapackage linux-headers-amd64 is not installed. Without it a kernel"
+	echo "      update arrives without headers and DKMS cannot rebuild this driver for it."
+fi
 exec > >(tee -a "$LOG") 2>&1
 chmod 644 "$LOG"
 echo "=== $(date) install $PKG $VER on $KVER ==="
@@ -131,6 +135,16 @@ done
 # 4. Install the new modules.
 dkms install "$PKG/$VER" -k "$KVER" --force || rollback "dkms install failed"
 depmod -a
+
+# Other installed kernels that have headers (e.g. the previous one, kept as
+# a fallback in the boot menu) get the modules too. Best effort.
+for kdir in /lib/modules/*/build; do
+	[ -e "$kdir/Makefile" ] || continue
+	k="$(basename "$(dirname "$kdir")")"
+	[ "$k" = "$KVER" ] && continue
+	echo "Also building for kernel $k"
+	dkms install "$PKG/$VER" -k "$k" --force >/dev/null 2>&1 || echo "  (skipped: build for $k failed)"
+done
 
 # 5. Configuration.
 cat > /etc/modprobe.d/$PKG.conf <<'EOC'

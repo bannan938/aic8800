@@ -78,7 +78,14 @@ sudo ./install.sh
    back within 90 seconds, puts the previous driver back.
 
 Afterwards `lsusb -d a69c:` should show `a69c:8d85` and `bluetoothctl show`
-should list a controller. DKMS rebuilds the modules on kernel updates.
+should list a controller.
+
+DKMS rebuilds the modules on kernel updates, **but only if the headers of the
+new kernel are installed**. Install the headers metapackage of your
+distribution (Debian: `linux-headers-amd64`) so that they follow every kernel
+update; otherwise the first boot into a new kernel has no Wi-Fi. If that
+happened: install `linux-headers-$(uname -r)` and run
+`sudo dkms autoinstall`.
 
 ### USB dongles
 
@@ -120,8 +127,8 @@ Then enable Secure Boot in the UEFI setup and check with `mokutil --sb-state`.
 ## Status
 
 Tested on one machine: AIC8800D80 PCIe card (`a69c:8d80`, Bluetooth
-`a69c:8d84` → `a69c:8d85`), Debian testing/unstable, kernel 7.2, x86-64,
-Secure Boot off.
+`a69c:8d84` → `a69c:8d85`), Debian testing/unstable, kernels 7.2 and 7.3,
+x86-64, Secure Boot off.
 
 | | |
 | --- | --- |
@@ -134,7 +141,8 @@ Secure Boot off.
 | Suspend/resume | **does not work reliably**: the test machine did not come back from an idle suspend (see the issue tracker) |
 | Bluetooth audio (A2DP/HFP), pairing | not tested |
 | AP, P2P and monitor mode | not tested |
-| Kernel 7.3 | builds (7.3.11 headers); not run |
+| Kernel 7.2 and 7.3 (7.2.12, 7.3.11) | works |
+| Module reload, and sysfs unbind/bind without reload | works |
 | USB dongles | builds (7.2, 7.3); not run |
 
 Throughput on the test machine is about 290 Mbit/s of TCP download on an
