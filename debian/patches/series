@@ -50,3 +50,6 @@ fix-pcie-untrusted-input-data-path.patch
 fix-pcie-untrusted-input-control-path.patch
 fix-usb-private-command-capability.patch
 fix-aic_btusb-tx-in-flight.patch
+fix-pcie-cfg80211-3.patch
+fix-pcie-data-path-3.patch
+fix-aic_btusb-sco-without-link.patch

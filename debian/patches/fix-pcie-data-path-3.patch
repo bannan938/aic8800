@@ -1,0 +1,128 @@
+Description: PCIe: non-SNAP frames, retry drop loop, smaller memory fixes
+ * Received frames had eight bytes removed as an LLC/SNAP header without
+   looking at them. Frames that are not SNAP encapsulated (spanning tree,
+   raw 802.2) lost payload and got an invented Ethernet type. They are now
+   converted to 802.3 frames with a length field.
+ * rwnx_txq_credit_update() counted up to nb_retry while dropping the retry
+   frames, which lowers nb_retry: half of them stayed queued.
+ * The per-station RX rate table is freed from debugfs context while the RX
+   tasklet counts into it; the tasklet is now held off during the free.
+ * aic_pcie_map_set() used the raw BAR register including its flag bits as
+   an address.
+ * aicwf_pcie_tran() released the bounce buffer of a read that had timed
+   out, while the device could still write to it.
+ Build-tested only.
+Author: bannan938 <127300889+bannan938@users.noreply.github.com>
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.c
+@@ -3083,15 +3083,35 @@
+ 				 * back into the descriptor the device wrote in front of
+ 				 * the frame, and the addresses copied below would
+ 				 * overwrite its vif/station indices. */
+-				if (skb->len < pull_len) {
++				if (skb->len >= pull_len &&
++				    (!memcmp(skb->data + pull_len - 8, rfc1042_header, 6) ||
++				     !memcmp(skb->data + pull_len - 8, bridge_tunnel_header, 6))) {
++					/* LLC/SNAP encapsulated: the two bytes after the
++					 * SNAP header are the Ethernet type */
++					skb_pull(skb, pull_len);
++					skb_push(skb, 14);
++					memcpy(skb->data, ra, MAC_ADDR_LEN);
++					memcpy(&skb->data[6], ta, MAC_ADDR_LEN);
++					memcpy(&skb->data[12], ether_type, 2);
++				} else if (skb->len > pull_len - 8) {
++					/* Anything else (spanning tree, raw 802.2, IPX)
++					 * keeps its LLC header and becomes an 802.3
++					 * frame with a length field. Stripping eight
++					 * bytes regardless cut into the payload and
++					 * invented an Ethernet type. */
++					u16 plen;
++
++					skb_pull(skb, pull_len - 8);
++					plen = skb->len;
++					skb_push(skb, 14);
++					memcpy(skb->data, ra, MAC_ADDR_LEN);
++					memcpy(&skb->data[6], ta, MAC_ADDR_LEN);
++					skb->data[12] = plen >> 8;
++					skb->data[13] = plen & 0xff;
++				} else {
+ 					dev_kfree_skb(skb);
+ 					goto end;
+ 				}
+-				skb_pull(skb, pull_len);
+-				skb_push(skb, 14);
+-				memcpy(skb->data, ra, MAC_ADDR_LEN);
+-				memcpy(&skb->data[6], ta, MAC_ADDR_LEN);
+-				memcpy(&skb->data[12], ether_type, 2);
+ 			}
+ 		}
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.c
+@@ -2367,10 +2367,14 @@
+ 
+     // Drop all the retry packets of a BA that was deleted
+     if (update < NX_TXQ_INITIAL_CREDITS) {
+-        int packet;
++        /* nb_retry goes down with every frame dropped: counting up to it
++         * at the same time left half of them queued */
++        while (txq->nb_retry && skb_peek(&txq->sk_list)) {
++            int before = txq->nb_retry;
+ 
+-        for (packet = 0; packet < txq->nb_retry; packet++) {
+             rwnx_txq_drop_skb(txq, skb_peek(&txq->sk_list), rwnx_hw, true);
++            if (txq->nb_retry >= before)
++                break;	/* did not make progress */
+         }
+     }
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_debugfs.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_debugfs.c
+@@ -2293,14 +2293,17 @@
+ 			rwnx_debugfs->rc_config[sta_idx] = -1;
+ 
+ 	} else {
+-		/* unregister the sta */
++		/* unregister the sta. The RX path (tasklet) counts into this
++		 * table without a lock: keep it out while the table goes away. */
++		tasklet_disable(&rwnx_hw->task);
++		sta->stats.rx_rate.size = 0;
+ 		if (sta->stats.rx_rate.table) {
+ 			kfree(sta->stats.rx_rate.table);
+ 			sta->stats.rx_rate.table = NULL;
+ 		}
+-		sta->stats.rx_rate.size = 0;
+ 		sta->stats.rx_rate.cpt  = 0;
+ 		sta->stats.rx_rate.rate_cnt = 0;
++		tasklet_enable(&rwnx_hw->task);
+ 
+ 		/* If fix rate was set for this station, save the configuration in case
+ 		   we reconnect to this station within RC_CONFIG_DUR msec */
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie_api.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie_api.c
+@@ -20,7 +20,8 @@
+     u32 bar0 ;
+     // set aic pcie map table, tbl[idx] map [base] to [addr] in [limt] on bar0
+     LOG_INFO("map %d: %04x~%04x -> %08x", idx, base, limt, addr);
+-    bar0 = adev->bar0;
++    /* adev->bar0 is the raw register: strip the type/prefetch bits */
++    bar0 = adev->bar0 & PCI_BASE_ADDRESS_MEM_MASK;
+     aicwf_pcie_cfg_x(adev, 0x900, 0x80000000 + idx);
+     aicwf_pcie_cfg_x(adev, 0x90C, bar0 + base);
+     aicwf_pcie_cfg_x(adev, 0x910, 0);
+@@ -239,6 +240,13 @@
+     else
+     {
+         ret = aicwf_pcie_dma(adev, (void *)addr_dma, addr_emb, blen, dir);
++        if (ret == -1 && rem) {
++            /* The transfer did not complete and cannot be cancelled: the
++             * device may still write to this buffer. Leaking it (and its
++             * mapping) is the safe choice. */
++            LOG_WARN("dma read did not complete, buffer not released");
++            return ret;
++        }
+ #ifdef AIC_PCIE_API_DELAY
+         udelay(10); // a poor way for data integrity
+ #else
