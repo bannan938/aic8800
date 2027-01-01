@@ -34,6 +34,13 @@ untouched vendor sources in `src/`, exactly like upstream does it.
 | `fix-pcie-untrusted-input-control-path` | Firmware confirms limited to the size of the caller's buffer, beacon length, range-checked interface/station lookups in all firmware message handlers, configuration file parser. |
 | `fix-usb-private-command-capability` | USB driver: the private command ioctl (RF test, eFuse writes) was open to every local user. |
 | `fix-aic_btusb-tx-in-flight` | Autosuspend accounting after a failed deferred transmit. |
+| `fix-pcie-cfg80211-3` | Connection state reset when the interface goes down, `get_station` without a known rate, survey noise, module parameter descriptions that match the code. |
+| `fix-pcie-data-path-3` | Frames without an LLC/SNAP header, the retry drop loop, three smaller memory fixes. |
+| `fix-aic_btusb-sco-without-link` | SCO data that arrives without a SCO link is dropped instead of logged frame by frame. |
+| `debug-pcie-pm-markers-selftest` | Log markers for every suspend/resume stage and a stepwise self-test (`pm_selftest`), see `combo/pm-debug`. |
+| `fix-pcie-suspend-detach` | **Suspend works**: the driver unbinds from the card before the system suspends and binds again after resume (`suspend_detach=1`, default) instead of the vendor's in-place firmware restart, which hung the machine. Firmware files are read through the kernel's firmware loader when `filp_open()` is not usable. |
+| `fix-aic_btusb-wbs-default` | Wideband speech (mSBC) advertised by default. |
+| `fix-pcie-regulatory-kernel-domain` | **The card follows the kernel's regulatory domain** (`custregd=0`, default): channel flags and power limits from cfg80211, passive scan and radar flags passed to the firmware. |
 
 Three of upstream's USB patches had LF hunks for CRLF source files and were
 rejected by GNU patch 2.8; their hunks now carry the line endings of the files
@@ -64,6 +71,13 @@ sudo apt install dkms build-essential patch linux-headers-$(uname -r)
 git clone https://github.com/bannan938/aic8800.git
 cd aic8800/combo
 sudo ./install.sh
+```
+
+To set the regulatory country (recommended; without one the card stays in the
+world domain, which only scans passively on 5 GHz):
+
+```sh
+sudo ./install.sh --country NO      # two-letter code; kept by later installs
 ```
 
 `install.sh`
@@ -145,10 +159,11 @@ x86-64, Secure Boot off.
 | Cold boot: both modules load, Wi-Fi connects, controller present | works |
 | Modules signed by DKMS | works |
 | Boot with Secure Boot enabled and the key enrolled | not tested |
-| Suspend/resume | **did not work**: the machine never came back, because of an invalid memory access in the resume handler. That is fixed in `fix-pcie-resume-teardown`, but suspend has not been tried again since, so treat it as untested |
+| Suspend/resume (S3) | works: the interface goes away before suspend and is back a few seconds after resume; the Bluetooth controller restarts with it. The vendor's own suspend/resume callbacks (`suspend_detach=0`) hang the machine and can leave the card answering as `a69c:8820` until the next full power cycle |
+| Regulatory domain (`iw reg set`, world domain, DFS channel as a station) | works |
 | Bluetooth pairing, A2DP playback (SBC) to a headset | works |
 | Bluetooth HFP/HSP with CVSD (headset microphone and playback) | works with `aic_btusb`; fails with the generic `btusb` (every SCO frame is rejected) |
-| Bluetooth HFP with mSBC (wideband speech) | not available, also with `enable_wbs=1` |
+| Bluetooth HFP with mSBC (wideband speech) | works with `aic_btusb` (eSCO, transparent air mode); not judged by ear |
 | AP, P2P and monitor mode | not tested |
 | Kernel 7.2 and 7.3 (7.2.12, 7.3.11) | works |
 | Module reload, and sysfs unbind/bind without reload | works |
@@ -157,6 +172,33 @@ x86-64, Secure Boot off.
 Throughput on the test machine is 230-330 Mbit/s of TCP download on an
 80 MHz HE link (1 spatial stream, PHY rate 450-480 Mbit/s), and 170-260
 Mbit/s while an A2DP stream is playing.
+
+### Suspend and resume
+
+The vendor driver suspends by putting the chip into D3 and restarting its
+firmware in place on resume. On the single-BAR AIC8800D80 card that hangs the
+machine without a trace, and the chip was seen to come back with another
+device ID and BAR layout (`a69c:8820`, four BARs), which only a full power
+cycle clears. This fork does not use that path: a PM notifier unbinds the
+driver before the system suspends and binds it again afterwards, so a resume
+is an ordinary `probe()`. To the system the interface disappears and returns,
+as on a module reload; NetworkManager reconnects by itself.
+
+`combo/pm-debug` holds what was used to find this out and is useful for any
+suspend hang: `aic_pm_guard`, a module that panics with the blocked tasks in
+the log when a suspend/resume cycle stays awake too long (Debian kernels have
+no `CONFIG_DPM_WATCHDOG`), and `pm-debug.sh`, which arms it together with the
+chipset watchdog, collects the log from pstore after the reboot and runs the
+tests from a stepwise driver self-test up to a real suspend.
+
+### Regulatory domain
+
+`custregd=0` (default): the wiphy is an ordinary cfg80211 wiphy. `iw reg get`
+shows the domain in use, `iw reg set XX` or `cfg80211.ieee80211_regdom=XX`
+(written by `install.sh --country XX`) changes it, and channels the domain
+marks as passive or radar are scanned passively. `custregd=1` brings back the
+vendor behaviour: a self-managed wiphy with a permissive built-in table that
+ignores all of the above.
 
 ### Code review
 

@@ -53,3 +53,7 @@ fix-aic_btusb-tx-in-flight.patch
 fix-pcie-cfg80211-3.patch
 fix-pcie-data-path-3.patch
 fix-aic_btusb-sco-without-link.patch
+debug-pcie-pm-markers-selftest.patch
+fix-pcie-suspend-detach.patch
+fix-aic_btusb-wbs-default.patch
+fix-pcie-regulatory-kernel-domain.patch

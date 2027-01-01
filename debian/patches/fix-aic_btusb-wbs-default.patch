@@ -1,0 +1,39 @@
+Description: aic_btusb: advertise wideband speech by default
+ With the controller bound to aic_btusb, an HFP link with mSBC comes up as
+ eSCO with transparent air mode and carries audio in both directions
+ (verified with a headset on the AIC8800D80 PCIe card). enable_wbs is
+ therefore on by default; enable_wbs=0 restores CVSD-only operation.
+Author: bannan938 <127300889+bannan938@users.noreply.github.com>
+Forwarded: no
+---
+--- a/src/USB/driver_fw/drivers/aic_btusb/aic_btusb.c
++++ b/src/USB/driver_fw/drivers/aic_btusb/aic_btusb.c
+@@ -4997,7 +4997,7 @@
+ }
+ 
+ 
+-static bool enable_wbs;
++static bool enable_wbs = true;
+ 
+ static int btusb_probe(struct usb_interface *intf, const struct usb_device_id *id)
+ {
+@@ -5174,7 +5174,7 @@
+     }
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
+-    /* Opt-in, see the parameter description. */
++    /* On by default, see the parameter description. */
+     if (enable_wbs) {
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+         hci_set_quirk(hdev, HCI_QUIRK_WIDEBAND_SPEECH_SUPPORTED);
+@@ -5559,8 +5559,8 @@
+ MODULE_PARM_DESC(mp_drv_mode, "0: NORMAL; 1: MP MODE");
+ 
+ module_param(enable_wbs, bool, 0444);
+-MODULE_PARM_DESC(enable_wbs, "Advertise wideband speech (mSBC for HFP) to the Bluetooth stack. "
+-                 "Off by default: not verified on this controller");
++MODULE_PARM_DESC(enable_wbs, "Advertise wideband speech (mSBC for HFP) to the Bluetooth stack "
++                 "(default 1; eSCO with transparent air mode verified on the AIC8800D80)");
+ 
+ /*
+  * This namespace only exists in Android GKI kernels, where the file access
