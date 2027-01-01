@@ -1,0 +1,246 @@
+Description: PCIe: cfg80211 answers, regulatory mode and parameter texts
+ * rwnx_close() left drv_conn_state as it was. After an interface went down
+   while connected or disconnecting, no indication from the firmware could
+   reset it, and every later connect failed with EALREADY.
+ * get_station failed completely (EINVAL) when the firmware reported a TX or
+   RX rate format the driver has no mapping for. The station is now reported
+   without that rate.
+ * dump_survey reported a constant as the measured noise floor.
+ * custregd=0 (follow the kernel's regulatory domain) did not tell the
+   firmware about NO_IR and radar channels, so scans were active everywhere.
+   The channel flags are now passed on in that mode. The default
+   (custregd=1, built-in rules) is unchanged.
+ * Module parameter descriptions said things the code does not do (use_80,
+   sgi80, nss, ftl, tx_to_*, custregd default, mutx); country_code had none.
+ * The last line of a user configuration file was ignored when it did not
+   end in a newline.
+ Build-tested only.
+Author: bannan938 <127300889+bannan938@users.noreply.github.com>
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -1333,6 +1333,12 @@
+ 	}
+ 
+ 	rwnx_vif->up = false;
++	/* The interface is going down and the firmware interface with it: no
++	 * disconnect indication can get through any more (vif_table[] was
++	 * cleared above). A state left in CONNECTED or DISCONNECTING would make
++	 * every later connect on this interface fail with EALREADY. */
++	if (RWNX_VIF_TYPE (rwnx_vif) == NL80211_IFTYPE_STATION || RWNX_VIF_TYPE (rwnx_vif) == NL80211_IFTYPE_P2P_CLIENT)
++		atomic_set (&rwnx_vif->drv_conn_state, (int) RWNX_DRV_STATUS_DISCONNECTED);
+ 
+ 	if (netif_carrier_ok (dev))
+ 		{
+@@ -4441,6 +4447,8 @@
+ 		//info->noise = rwnx_survey->noise_dbm;
+ 		info->noise = ((IS_2P4GHZ(info->channel->center_freq)) ? DEFAULT_NOISE_FLOOR_2GHZ :
+ 				(IS_5GHZ(info->channel->center_freq)) ? DEFAULT_NOISE_FLOOR_5GHZ : DEFAULT_NOISE_FLOOR_5GHZ);
++		/* that is a constant, not a measurement: do not claim otherwise */
++		info->filled &= ~SURVEY_INFO_NOISE_DBM;
+ 
+ 		// Set the survey report as not used
+ 		rwnx_survey->filled = 0;
+@@ -5071,6 +5079,7 @@
+ 	struct rx_vector_1 *rx_vect1 = &stats->last_rx.rx_vect1;
+ 	union rwnx_rate_ctrl_info *rate_info;
+ 	struct mm_get_sta_info_cfm cfm = {0};
++	bool tx_rate_known = true, rx_rate_known = true;
+ 
+ 	/* on failure cfm would be stack garbage */
+ 	if (rwnx_send_get_sta_info_req(vif->rwnx_hw, sta->sta_idx, &cfm))
+@@ -5091,8 +5100,9 @@
+ 	case FORMATMOD_NON_HT_DUP_OFDM:
+ 		sinfo->txrate.flags = 0;
+ 		if (rate_info->mcsIndexTx >= 12 /* entries in tx_legrates_lut_rate[] */)
+-			return -EINVAL;
+-		sinfo->txrate.legacy = tx_legrates_lut_rate[rate_info->mcsIndexTx];
++			tx_rate_known = false;
++		else
++			sinfo->txrate.legacy = tx_legrates_lut_rate[rate_info->mcsIndexTx];
+ 		break;
+ 	case FORMATMOD_HT_MF:
+ 	case FORMATMOD_HT_GF:
+@@ -5119,7 +5129,9 @@
+ 		break;
+ #endif
+ 	default:
+-		return -EINVAL;
++		/* signal, counters and the rest are still worth reporting */
++		tx_rate_known = false;
++		break;
+ 	}
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 0, 0)
+@@ -5147,7 +5159,9 @@
+ #endif
+ 
+ 	sinfo->txrate.nss = 1;
+-	sinfo->filled |= (BIT(NL80211_STA_INFO_TX_BITRATE) | BIT(NL80211_STA_INFO_TX_FAILED));
++	sinfo->filled |= BIT(NL80211_STA_INFO_TX_FAILED);
++	if (tx_rate_known)
++		sinfo->filled |= BIT(NL80211_STA_INFO_TX_BITRATE);
+ 
+ 	sinfo->inactive_time = jiffies_to_msecs(jiffies - vif->rwnx_hw->stats.last_tx);
+ 	sinfo->rx_bytes = vif->net_stats.rx_bytes;
+@@ -5220,7 +5234,10 @@
+ 		break;
+ #endif
+ 	default:
+-		return -EINVAL;
++		/* a format we cannot describe: report the station without an RX
++		 * rate instead of failing the whole request */
++		rx_rate_known = false;
++		break;
+ 	}
+ 
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 0, 0)
+@@ -5229,16 +5246,18 @@
+ 					 STATION_INFO_TX_BYTES64 |
+ 					 STATION_INFO_RX_PACKETS |
+ 					 STATION_INFO_TX_PACKETS |
+-					 STATION_INFO_SIGNAL |
+-					 STATION_INFO_RX_BITRATE);
++					 STATION_INFO_SIGNAL);
++	if (rx_rate_known)
++		sinfo->filled |= STATION_INFO_RX_BITRATE;
+ #else
+ 	sinfo->filled |= (BIT(NL80211_STA_INFO_INACTIVE_TIME) |
+ 					 BIT(NL80211_STA_INFO_RX_BYTES64)    |
+ 					 BIT(NL80211_STA_INFO_TX_BYTES64)    |
+ 					 BIT(NL80211_STA_INFO_RX_PACKETS)    |
+ 					 BIT(NL80211_STA_INFO_TX_PACKETS)    |
+-					 BIT(NL80211_STA_INFO_SIGNAL)        |
+-					 BIT(NL80211_STA_INFO_RX_BITRATE));
++					 BIT(NL80211_STA_INFO_SIGNAL));
++	if (rx_rate_known)
++		sinfo->filled |= BIT(NL80211_STA_INFO_RX_BITRATE);
+ #endif
+ 
+ 	return 0;
+@@ -6260,6 +6279,9 @@
+ 	memcpy(wiphy->fw_version, fw_version.fw_version, fw_version.fw_version_len>32? 32 : fw_version.fw_version_len);
+ 	AICWFDBG(LOGINFO, "Firmware Version: %s\r\n", fw_version.fw_version);
+ 
++	/* The channel tables are static and keep the flags of an earlier probe.
++	 * (With custregd=0 the flags are set by the regulatory core when the
++	 * wiphy is registered, after this.) */
+ 	wiphy->bands[NL80211_BAND_2GHZ] = &rwnx_band_2GHz;
+ 	for(i = 0; i < wiphy->bands[NL80211_BAND_2GHZ]->n_channels; i++) {
+ 		wiphy->bands[NL80211_BAND_2GHZ]->channels[i].flags = 0;
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_tx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_tx.c
+@@ -124,6 +124,19 @@
+ static inline u8_l get_chan_flags(uint32_t flags)
+ {
+ 	u8_l chan_flags = 0;
++
++	/* custregd=0: the wiphy follows the kernel's regulatory domain, and
++	 * then the firmware has to be told which channels it must not
++	 * transmit on unprompted (passive scan) and which need radar
++	 * detection. With the built-in custom rules (the default) no channel
++	 * carries such a flag. */
++	if (!rwnx_mod_params.custregd) {
++		if (flags & IEEE80211_CHAN_NO_IR)
++			chan_flags |= CHAN_NO_IR;
++		if (flags & IEEE80211_CHAN_RADAR)
++			chan_flags |= CHAN_RADAR;
++		return chan_flags;
++	}
+ #ifdef CONFIG_RADAR_OR_IR_DETECT
+ 	#if LINUX_VERSION_CODE < KERNEL_VERSION(3, 14, 0)
+ 	if (flags & IEEE80211_CHAN_PASSIVE_SCAN)
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_mod_params.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_mod_params.c
+@@ -165,24 +165,24 @@
+ MODULE_PARM_DESC(sgi, "Advertise Short Guard Interval support (Default: 1)");
+ 
+ module_param_named(sgi80, rwnx_mod_params.sgi80, bool, S_IRUGO);
+-MODULE_PARM_DESC(sgi80, "Advertise Short Guard Interval support for 80MHz (Default: 1)");
++MODULE_PARM_DESC(sgi80, "Advertise Short Guard Interval support for 80MHz (no effect: always enabled)");
+ 
+ module_param_named(use_2040, rwnx_mod_params.use_2040, bool, S_IRUGO);
+ MODULE_PARM_DESC(use_2040, "Use tweaked 20-40MHz mode (Default: 1)");
+ 
+ module_param_named(use_80, rwnx_mod_params.use_80, bool, S_IRUGO);
+-MODULE_PARM_DESC(use_80, "Enable 80MHz (Default: 1)");
++MODULE_PARM_DESC(use_80, "Enable 80MHz (no effect: always enabled)");
+ 
+ module_param_named(custregd, rwnx_mod_params.custregd, bool, S_IRUGO);
+ MODULE_PARM_DESC(custregd,
+-				 "Use permissive custom regulatory rules (for testing ONLY) (Default: 0)");
++				 "1: use the driver's built-in permissive regulatory rules (default). 0: follow the kernel's regulatory domain (untested)");
+ 
+ module_param_named(custchan, rwnx_mod_params.custchan, bool, S_IRUGO);
+ MODULE_PARM_DESC(custchan,
+ 				 "Extend channel set to non-standard channels (for testing ONLY) (Default: 0)");
+ 
+ module_param_named(nss, rwnx_mod_params.nss, int, S_IRUGO);
+-MODULE_PARM_DESC(nss, "1 <= nss <= 2 : Supported number of Spatial Streams (Default: 1)");
++MODULE_PARM_DESC(nss, "1 <= nss <= 2 : Supported number of Spatial Streams (forced to 1 on the single-antenna AIC8800D80)");
+ 
+ module_param_named(amsdu_rx_max, rwnx_mod_params.amsdu_rx_max, int, S_IRUGO);
+ MODULE_PARM_DESC(amsdu_rx_max, "0 <= amsdu_rx_max <= 2 : Maximum A-MSDU size supported in RX\n"
+@@ -205,7 +205,7 @@
+ MODULE_PARM_DESC(murx, "Enable MU-MIMO RX Capability (Default: 1-Enabled)");
+ 
+ module_param_named(mutx, rwnx_mod_params.mutx, bool, S_IRUGO);
+-MODULE_PARM_DESC(mutx, "Enable MU-MIMO TX Capability (Default: 1-Enabled)");
++MODULE_PARM_DESC(mutx, "Advertise MU-MIMO TX (beamformer) capability (Default: 1; not checked against the firmware)");
+ 
+ module_param_named(mutx_on, rwnx_mod_params.mutx_on, bool, S_IRUGO | S_IWUSR);
+ MODULE_PARM_DESC(mutx_on, "Enable MU-MIMO transmissions (Default: 1-Enabled)");
+@@ -229,26 +229,26 @@
+ MODULE_PARM_DESC(uf, "Enable Unsupported HT Frame Logging (Default: 0-Disabled)");
+ 
+ module_param_named(ftl, rwnx_mod_params.ftl, charp, S_IRUGO);
+-MODULE_PARM_DESC(ftl, "Firmware trace level  (Default: \"\")");
++MODULE_PARM_DESC(ftl, "Firmware trace level (no effect in this build)");
+ 
+ module_param_named(dpsm, rwnx_mod_params.dpsm, bool, S_IRUGO);
+ MODULE_PARM_DESC(dpsm, "Enable Dynamic PowerSaving (Default: 1-Enabled)");
+ 
+ module_param_named(tx_to_bk, rwnx_mod_params.tx_to_bk, int, S_IRUGO);
+ MODULE_PARM_DESC(tx_to_bk,
+-     "TX timeout for BK, in ms (Default: 0, Max: 65535). If 0, default value is applied");
++     "TX timeout for BK (no effect in this build)");
+ 
+ module_param_named(tx_to_be, rwnx_mod_params.tx_to_be, int, S_IRUGO);
+ MODULE_PARM_DESC(tx_to_be,
+-     "TX timeout for BE, in ms (Default: 0, Max: 65535). If 0, default value is applied");
++     "TX timeout for BE (no effect in this build)");
+ 
+ module_param_named(tx_to_vi, rwnx_mod_params.tx_to_vi, int, S_IRUGO);
+ MODULE_PARM_DESC(tx_to_vi,
+-     "TX timeout for VI, in ms (Default: 0, Max: 65535). If 0, default value is applied");
++     "TX timeout for VI (no effect in this build)");
+ 
+ module_param_named(tx_to_vo, rwnx_mod_params.tx_to_vo, int, S_IRUGO);
+ MODULE_PARM_DESC(tx_to_vo,
+-     "TX timeout for VO, in ms (Default: 0, Max: 65535). If 0, default value is applied");
++     "TX timeout for VO (no effect in this build)");
+ 
+ #ifdef DEFAULT_COUNTRY_CODE
+ char default_ccode[4] = DEFAULT_COUNTRY_CODE;
+@@ -258,6 +258,7 @@
+ 
+ char country_code[4];
+ module_param_string(country_code, country_code, 4, 0600);
++MODULE_PARM_DESC(country_code, "Shows the country code in use; writing it has no effect (use the vendor \"country_set\" private command)");
+ 
+ #if 0
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 14, 0)
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_platform.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_platform.c
+@@ -1830,6 +1830,10 @@
+                 value[char_counter++] = buffer[i];
+         }
+     }
++
++    /* a last line that does not end in a newline counts as well */
++    if (parse_state == GET_VALUE && command[0] != 0 && value[0] != 0)
++        rwnx_plat_nvram_set_value_v3(command, value);
+ }
+ 
+ void rwnx_plat_userconfig_parsing(struct rwnx_hw *rwnx_hw, char *buffer, int size)
