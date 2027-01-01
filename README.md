@@ -71,13 +71,13 @@ every installed kernel, and again automatically when a kernel is updated.
 
 ```sh
 # Debian, Ubuntu
-sudo apt install linux-headers-$(uname -r) ./aic8800-pcie-combo-dkms_5.0.1-1_all.deb
+sudo apt install linux-headers-$(uname -r) ./aic8800-pcie-combo-dkms_5.0.2-1_all.deb
 # Fedora
-sudo dnf install kernel-devel ./aic8800-pcie-combo-dkms-5.0.1-1.fc*.noarch.rpm
+sudo dnf install kernel-devel ./aic8800-pcie-combo-dkms-5.0.2-1.fc*.noarch.rpm
 # openSUSE
-sudo zypper install kernel-default-devel ./aic8800-pcie-combo-dkms-5.0.1-1.suse.noarch.rpm
+sudo zypper install kernel-default-devel ./aic8800-pcie-combo-dkms-5.0.2-1.suse.noarch.rpm
 # anything else with dkms, make, a C compiler and kernel headers
-tar xf aic8800-pcie-combo-dkms-5.0.1.tar.gz && sudo aic8800-pcie-combo-dkms-5.0.1/install.sh
+tar xf aic8800-pcie-combo-dkms-5.0.2.tar.gz && sudo aic8800-pcie-combo-dkms-5.0.2/install.sh
 ```
 
 Then reboot (or, on a first installation, the driver is loaded right away).

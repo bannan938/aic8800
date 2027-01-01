@@ -6,6 +6,7 @@
 | --- | --- |
 | `development` | **All further work happens here.** New patches, fixes for open issues, packaging changes. May be untested. |
 | `main` | The latest state that was installed and tested on real hardware. Only moves forward by merging `development` after the test list below has passed. |
+| `release2` | The source of release 2 (version 5.0.2). Frozen in the same way as `release1`; tags `release2.N`. |
 | `release1` | The source of release 1 (version 5.0.1). Frozen: only a fix for a serious defect in that release goes here, followed by a new tag `release1.N`. |
 
 Do not commit to `main` or a release branch directly. Start from
