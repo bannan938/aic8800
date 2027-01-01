@@ -1,0 +1,26 @@
+Description: usb: require CAP_NET_ADMIN for the private command ioctl
+ The capability check of the private command ioctl is commented out in the
+ USB Wi-Fi driver, as it was in the PCIe driver. With a dongle plugged in,
+ any local user could start RF test transmissions or rewrite the eFuse (MAC
+ address, calibration data) through SIOCDEVPRIVATE+1. Restore the check.
+ Build-tested only: no USB dongle was available.
+Forwarded: no
+---
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aic_priv_cmd.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aic_priv_cmd.c
+@@ -1998,10 +1998,13 @@
+ 	//net_os_wake_lock(net);
+ 
+ 
+-/*	if (!capable(CAP_NET_ADMIN)) {
++	/* The commands behind this ioctl start RF test transmissions and write
++	 * the eFuse (MAC address, calibration). The kernel does not check
++	 * capabilities for SIOCDEVPRIVATE, so it has to happen here. */
++	if (!capable(CAP_NET_ADMIN)) {
+ 		ret = -EPERM;
+ 		goto exit;
+-	}*/
++	}
+ 	if (!ifr->ifr_data) {
+ 		ret = -EINVAL;
+ 		goto exit;
