@@ -1,0 +1,286 @@
+Description: PCIe: suspend/resume markers, stepwise self-test, ID check on resume
+ A resume that hangs the machine left nothing to go by. Every stage of
+ suspend and resume now logs a marker ("aic8800: pm: ..."), and the two
+ callbacks are split into steps that can be run one at a time through the
+ pm_selftest module parameter while the rest of the system stays awake
+ (see combo/pm-debug). pm_step_delay_ms lets each marker reach the disk.
+ .
+ Resume now reads the vendor and device ID before it touches the device. The
+ chip has been seen to come back as a69c:8820 with four BARs instead of
+ a69c:8d80 with one; restarting the firmware through register windows that
+ are not there is not attempted any more, resume fails with ENODEV instead.
+Author: bannan938 <127300889+bannan938@users.noreply.github.com>
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie.c
+@@ -278,6 +278,22 @@
+ void rwnx_plat_bt_clear(struct rwnx_hw *rwnx_hw);
+ #endif
+ 
++/*
++ * Suspend/resume markers. A resume that hangs leaves no other trace than the
++ * kernel log (recovered from pstore after a panic), so every stage says when
++ * it starts. pm_step_delay_ms makes each marker wait, which gives the log a
++ * chance to reach the disk during the stepwise self-test (pm_selftest).
++ */
++static unsigned int pm_step_delay_ms;
++module_param(pm_step_delay_ms, uint, 0644);
++MODULE_PARM_DESC(pm_step_delay_ms, "Debug: wait this long after each suspend/resume marker (default 0)");
++
++#define PMSTEP(fmt, ...) do { \
++		pr_info("aic8800: pm: " fmt "\n", ##__VA_ARGS__); \
++		if (pm_step_delay_ms) \
++			msleep(pm_step_delay_ms); \
++	} while (0)
++
+ static int aicwf_sw_resume(void)
+ {
+ 	struct rwnx_hw *rwnx_hw = g_rwnx_plat->pcidev->rwnx_hw;
+@@ -358,18 +374,22 @@
+ 	 * windows have to be set up for that; the access self-test, which
+ 	 * writes test patterns into the shared memory a running firmware
+ 	 * uses, comes after the halt. */
++	PMSTEP("resume: window setup");
+ 	if(rwnx_hw->pcidev->chip_id == PRODUCT_ID_AIC8800D80X2 || rwnx_hw->pcidev->bar_count == 1)
+ 		aicwf_pcie_cfg(rwnx_hw->pcidev);
++	PMSTEP("resume: halt firmware");
+ #ifdef CONFIG_USB_BT
+ 	rwnx_plat_bt_halt(rwnx_hw);
+ #endif
+ 	rwnx_plat_fmac_halt(rwnx_hw);
++	PMSTEP("resume: clear interrupt sources");
+ #ifdef CONFIG_USB_BT
+ 	rwnx_plat_bt_clear(rwnx_hw);
+ #endif
+ 	rwnx_plat_fmac_clear(rwnx_hw);
+ 
+ 	if(rwnx_hw->pcidev->chip_id == PRODUCT_ID_AIC8800D80X2 || rwnx_hw->pcidev->bar_count == 1) {
++		PMSTEP("resume: access self-test");
+ 		ret = aicwf_pcie_setst(rwnx_hw->pcidev);
+ 		if(ret) {
+ 			printk("%s: pci set&tst fail\n", __func__);
+@@ -378,6 +398,7 @@
+ 	}
+ 
+ #ifdef CONFIG_USB_BT
++    PMSTEP("resume: bluetooth patches");
+     head = aicbt_patch_table_alloc(rwnx_hw, FW_PATCH_TABLE_NAME_8800D80_U02);
+     if (head == NULL){
+         printk("aicbt_patch_table_alloc fail\n");
+@@ -418,6 +439,7 @@
+ 
+ 	#ifndef CONFIG_ROM_PATCH_EN
+ 	#ifdef CONFIG_DOWNLOAD_FW
++    PMSTEP("resume: firmware upload");
+     if(rwnx_hw->pcidev->chip_id == PRODUCT_ID_AIC8800D80) {
+         if (testmode == 0)
+             #ifdef CONFIG_USB_BT
+@@ -442,6 +464,7 @@
+ 		return ret;
+ 	}
+ 
++	PMSTEP("resume: patch configuration");
+ 	if(rwnx_hw->pcidev->chip_id == PRODUCT_ID_AIC8800D80) {
+ 		/* do not start the firmware on a half-written patch table */
+ 		if (patch_config(rwnx_hw)) {
+@@ -452,12 +475,15 @@
+ 		// tbd
+ 	}
+ 
++	PMSTEP("resume: start firmware");
+ 	pcie_reset_firmware(rwnx_hw, RAM_FMAC_FW_ADDR);
+ 
+ 	#endif /* !CONFIG_ROM_PATCH_EN */
+ 	#endif
+ 
++	PMSTEP("resume: rebuild host rings");
+ 	aicwf_sw_resume();
++	PMSTEP("resume: drain command queue");
+ 
+ //	struct rwnx_cmd *cur, *nxt;
+ 	/* The firmware was reloaded: nothing that is still queued will ever
+@@ -488,6 +514,7 @@
+ 	 * again. (The restore request itself is sent without waiting for a
+ 	 * confirm.) */
+ 	rwnx_hw->pci_suspending = 0;
++	PMSTEP("resume: restore request to firmware");
+ #ifdef USE_5G
+ 	ret  = rwnx_send_resume_restore(rwnx_hw, 1, 0, CO_BIT(5), 0, rwnx_vif_param);
+ #else
+@@ -499,6 +526,7 @@
+ 	}
+ 
+ 	msleep(200);
++	PMSTEP("resume: firmware restored");
+ 
+ 	return ret;
+ }
+@@ -976,14 +1004,15 @@
+ 	kfree(pci);
+ }
+ 
+-static int aicwf_pcie_suspend(struct pci_dev *pdev, pm_message_t state)
++/* first half of suspend: quiesce the driver, save and disable the device */
++static int aicwf_pcie_pm_quiesce(struct pci_dev *pdev)
+ {
+ 	int ret = 0, i = 0;
+ 	//g_rwnx_plat->pcidev->rwnx_hw->pci_suspending = 1;
+ 	struct rwnx_hw *rwnx_hw = g_rwnx_plat->pcidev->rwnx_hw;
+ 	struct rwnx_vif *rwnx_vif;
+ 
+-	AICWFDBG(LOGINFO, "%s\n", __func__);
++	PMSTEP("suspend: quiesce driver");
+ 	list_for_each_entry(rwnx_vif, &rwnx_hw->vifs, list) {
+ 		if (rwnx_vif->up) {
+ 			while ((int)atomic_read(&rwnx_vif->drv_conn_state) == (int)RWNX_DRV_STATUS_DISCONNECTING) {
+@@ -1028,6 +1057,7 @@
+ 	}
+ 	spin_unlock_bh(&rwnx_hw->cb_lock);
+ 
++	PMSTEP("suspend: save state, disable device");
+ 	ret = pci_save_state(pdev);
+ 	if (ret) {
+ 		printk("failed on pci_save_state %d\n", ret);
+@@ -1037,25 +1067,42 @@
+ 	}
+ 
+ 	pci_disable_device(pdev);
++	return 0;
++}
++
++static int aicwf_pcie_suspend(struct pci_dev *pdev, pm_message_t state)
++{
++	int ret = aicwf_pcie_pm_quiesce(pdev);
++
++	if (ret)
++		return ret;
++	PMSTEP("suspend: power state %d", pci_choose_state(pdev, state));
+ 	ret = pci_set_power_state(pdev, pci_choose_state(pdev, state));
+ 	if (ret)
+ 		printk("failed on pci_set_power_state %d\n", ret);
++	PMSTEP("suspend: done (%d)", ret);
+ 
+ 	return ret;
+ }
+ 
+-static int aicwf_pcie_resume(struct pci_dev *pdev)
++/* second step of resume: enable the device and put its configuration back */
++static int aicwf_pcie_pm_enable(struct pci_dev *pdev)
+ {
+-	struct rwnx_hw *rwnx_hw = g_rwnx_plat->pcidev->rwnx_hw;
+-	bool fw_started;
+-	int ret = 0;
+-
+-	printk("%s enter: %d\n", __func__, atomic_read(&rwnx_hw->txdata_cnt));
++	int ret;
++	u16 vid = 0xffff, did = 0xffff;
+ 
+-	ret = pci_set_power_state(pdev, PCI_D0);
+-	if (ret) {
+-		printk("failed on pci_set_power_state %d\n", ret);
+-		return ret;
++	pci_read_config_word(pdev, PCI_VENDOR_ID, &vid);
++	pci_read_config_word(pdev, PCI_DEVICE_ID, &did);
++	PMSTEP("resume: device answers as %04x:%04x, enable and restore", vid, did);
++	if (vid != pdev->vendor || did != pdev->device) {
++		/* Not the device that was suspended: gone, or reset into a
++		 * state the driver has never set up (the chip has been seen
++		 * to come back as a69c:8820). Its registers are not where
++		 * the restart code expects them, so leave it alone. */
++		pr_err("aic8800: device is %04x:%04x after resume, expected %04x:%04x; not restarting it\n",
++		       vid, did, pdev->vendor, pdev->device);
++		g_rwnx_plat->pcidev->rwnx_hw->pci_suspending = 0;
++		return -ENODEV;
+ 	}
+ 
+ 	ret = pci_enable_device(pdev);
+@@ -1073,6 +1120,15 @@
+ 		return ret;
+ 	}
+ #endif
++	return 0;
++}
++
++/* last step of resume: bring the firmware back */
++static int aicwf_pcie_pm_restart(struct pci_dev *pdev)
++{
++	struct rwnx_hw *rwnx_hw = g_rwnx_plat->pcidev->rwnx_hw;
++	bool fw_started;
++	int ret = 0;
+ 
+ 	/*
+ 	 * Only the three-BAR variant maps the firmware's memory through BAR 0.
+@@ -1112,6 +1168,72 @@
+ 	return ret;
+ }
+ 
++static int aicwf_pcie_resume(struct pci_dev *pdev)
++{
++	struct rwnx_hw *rwnx_hw = g_rwnx_plat->pcidev->rwnx_hw;
++	int ret = 0;
++
++	printk("%s enter: %d\n", __func__, atomic_read(&rwnx_hw->txdata_cnt));
++
++	PMSTEP("resume: power state D0");
++	ret = pci_set_power_state(pdev, PCI_D0);
++	if (ret) {
++		printk("failed on pci_set_power_state %d\n", ret);
++		return ret;
++	}
++
++	ret = aicwf_pcie_pm_enable(pdev);
++	if (ret)
++		return ret;
++	ret = aicwf_pcie_pm_restart(pdev);
++	PMSTEP("resume: done (%d)", ret);
++	return ret;
++}
++
++/*
++ * Stepwise self-test of the driver's own suspend and resume, for finding out
++ * which step takes the machine down. Nothing else is suspended, so the log
++ * of each step can reach the disk before the next one starts.
++ *   echo N > /sys/module/aic8800D80_fdrv/parameters/pm_selftest
++ *   1  quiesce the driver, save state, disable the device
++ *   2  power state D3hot
++ *   3  power state D0
++ *   4  enable the device, restore its configuration
++ *   5  restart the firmware
++ * The steps only make sense in this order. Traffic on the interface between
++ * step 1 and step 5 goes nowhere.
++ */
++static int pm_selftest_set(const char *val, const struct kernel_param *kp)
++{
++	struct pci_dev *pdev;
++	unsigned int step;
++	int ret = kstrtouint(val, 0, &step);
++
++	if (ret)
++		return ret;
++	if (!g_rwnx_plat || !g_rwnx_plat->pcidev || !g_rwnx_plat->pcidev->rwnx_hw)
++		return -ENODEV;
++	pdev = g_rwnx_plat->pcidev->pci_dev;
++
++	device_lock(&pdev->dev);
++	pr_info("aic8800: pm: self-test step %u begins\n", step);
++	switch (step) {
++	case 1: ret = aicwf_pcie_pm_quiesce(pdev); break;
++	case 2: ret = pci_set_power_state(pdev, PCI_D3hot); break;
++	case 3: ret = pci_set_power_state(pdev, PCI_D0); break;
++	case 4: ret = aicwf_pcie_pm_enable(pdev); break;
++	case 5: ret = aicwf_pcie_pm_restart(pdev); break;
++	default: ret = -EINVAL; break;
++	}
++	pr_info("aic8800: pm: self-test step %u returned %d\n", step, ret);
++	device_unlock(&pdev->dev);
++	return ret;
++}
++
++static const struct kernel_param_ops pm_selftest_ops = { .set = pm_selftest_set };
++module_param_cb(pm_selftest, &pm_selftest_ops, NULL, 0200);
++MODULE_PARM_DESC(pm_selftest, "Debug: run one step (1-5) of the driver's suspend/resume by hand");
++
+ static struct pci_driver aicwf_pci_driver = {
+ 	.name 	   = KBUILD_MODNAME,
+ 	.id_table  = aic8820_pci_ids,
