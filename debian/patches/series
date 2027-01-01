@@ -47,3 +47,4 @@ fix-pcie-private-commands-2.patch
 fix-aic_btusb-probe-resume.patch
 fix-pcie-resume-teardown.patch
 fix-pcie-untrusted-input-data-path.patch
+fix-pcie-untrusted-input-control-path.patch

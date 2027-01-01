@@ -1,0 +1,519 @@
+Description: pcie: bound what the firmware and user space hand to the control path
+ - A confirm from the firmware was copied into the caller's buffer, usually
+   a small struct on its stack, with a length taken from the message alone
+   (capped at 1 KiB). rwnx_send_msg() now records the size of the buffer and
+   the copy is limited to it.
+ - The beacon handed over by hostapd was copied into a 480-byte message
+   field without a length check.
+ - Every vif/station lookup in the firmware message handlers goes through a
+   range-checked helper; NULL results are handled (TKIP MIC failure, TDLS
+   peer PS, mesh, radar pulses, monitor channel context).
+ - Connect indication: the two IE lengths must fit the buffer they point
+   into; channel width index checked.
+ - Station indices in the station-add and AP-start confirms are checked
+   before they index sta_table[].
+ - debugfs: the per-station arrays were smaller than the range of station
+   indices; the number of rate samples from the firmware is bounded.
+ - Vendor command get_channel_list read past the 5 GHz channel table.
+ - The user configuration file parser wrote past two stack buffers for long
+   lines.
+ - Regulatory database lookup tested the entry before the bound.
+ - change_beacon passed an uninitialised DMA address to the firmware.
+ - A connect indication the driver cannot use is answered with a failed
+   connect result instead of being dropped, which left cfg80211 waiting.
+ - The firmware is not started when its patch table could not be written.
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_cmds.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_cmds.c
+@@ -533,8 +533,17 @@
+ 					msg->param_len = RWNX_CMD_E2AMSG_LEN_MAX;
+ 				}
+ 
+-				if (cmd->e2a_msg && msg->param_len)
+-					memcpy(cmd->e2a_msg, &msg->param, msg->param_len);
++				if (cmd->e2a_msg && msg->param_len) {
++					u16 len = msg->param_len;
++
++					/* never more than the caller's buffer holds */
++					if (len > cmd->e2a_len) {
++						pr_warn_ratelimited("aic8800: confirm %d is %u bytes, buffer is %u\n",
++								    msg->id, len, cmd->e2a_len);
++						len = cmd->e2a_len;
++					}
++					memcpy(cmd->e2a_msg, &msg->param, len);
++				}
+ 
+ 				if (RWNX_CMD_WAIT_COMPLETE(cmd->flags))
+ 					cmd_complete(cmd_mgr, cmd);
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_cmds.h
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_cmds.h
+@@ -80,6 +80,7 @@
+ 	lmac_msg_id_t reqid;
+ 	struct rwnx_cmd_a2emsg *a2e_msg;
+ 	char *e2a_msg;
++	u16 e2a_len;	/* size of the buffer e2a_msg points to */
+ 	u32 tkn;
+ 	u16 flags;
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_tx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_tx.c
+@@ -310,8 +310,20 @@
+ void rwnx_pm_relax(struct aic_sdio_dev *sdiodev);
+ void rwnx_pm_stay_awake(struct aic_sdio_dev *sdiodev);
+ 
+-static int rwnx_send_msg(struct rwnx_hw *rwnx_hw, const void *msg_params,
+-						 int reqcfm, lmac_msg_id_t reqid, void *cfm)
++/*
++ * The confirm of a request is copied into the caller's buffer, usually a
++ * small struct on its stack. The length of that copy used to come from the
++ * firmware alone. rwnx_send_msg() is therefore a macro that records the size
++ * of the object the caller passed (0 for "no buffer"), and the copy in
++ * cmd_mgr_msgind() is limited to it.
++ */
++#define RWNX_CFM_LEN(cfm) \
++	(__builtin_types_compatible_p(typeof(cfm), void *) ? 0 : sizeof(*(cfm)))
++#define rwnx_send_msg(rwnx_hw, msg_params, reqcfm, reqid, cfm) \
++	__rwnx_send_msg(rwnx_hw, msg_params, reqcfm, reqid, cfm, RWNX_CFM_LEN(cfm))
++
++static int __rwnx_send_msg(struct rwnx_hw *rwnx_hw, const void *msg_params,
++						 int reqcfm, lmac_msg_id_t reqid, void *cfm, size_t cfm_len)
+ {
+ 	struct lmac_msg *msg;
+ 	struct rwnx_cmd *cmd;
+@@ -389,6 +401,7 @@
+ 	cmd->reqid   = reqid;
+ 	cmd->a2e_msg = msg;
+ 	cmd->e2a_msg = cfm;
++	cmd->e2a_len = cfm ? cfm_len : 0;
+ 	if (nonblock)
+ 		cmd->flags = RWNX_CMD_FLAG_NONBLOCK;
+ 	if (reqcfm)
+@@ -763,6 +776,16 @@
+ 	if (!bcn_ie_req)
+ 		return -ENOMEM;
+ 
++	/* head + tail + TIM as configured from user space; the message has a
++	 * fixed buffer for it */
++	if (bcn_len > sizeof(bcn_ie_req->bcn_ie)) {
++		AICWFDBG(LOGERROR, "beacon of %u bytes does not fit (max %zu)\n",
++			 bcn_len, sizeof(bcn_ie_req->bcn_ie));
++		rwnx_msg_free(rwnx_hw, bcn_ie_req);
++		kfree(buf);
++		return -E2BIG;
++	}
++
+ 	bcn_ie_req->vif_idx = vif_idx;
+ 	bcn_ie_req->bcn_ie_len = bcn_len;
+ 	memcpy(bcn_ie_req->bcn_ie, (u8 *)buf, bcn_len);
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_rx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_rx.c
+@@ -25,6 +25,20 @@
+ #include "aicwf_txrxif.h"
+ #include "rwnx_msg_rx.h"
+ 
++/*
++ * Interface and station indices in firmware messages are not trusted: every
++ * lookup in this file goes through these, and gets NULL for a bad index.
++ */
++static inline struct rwnx_vif *rwnx_fw_vif(struct rwnx_hw *rwnx_hw, unsigned int idx)
++{
++	return idx < ARRAY_SIZE(rwnx_hw->vif_table) ? rwnx_hw->vif_table[idx] : NULL;
++}
++
++static inline struct rwnx_sta *rwnx_fw_sta(struct rwnx_hw *rwnx_hw, unsigned int idx)
++{
++	return idx < ARRAY_SIZE(rwnx_hw->sta_table) ? &rwnx_hw->sta_table[idx] : NULL;
++}
++
+ static int rwnx_freq_to_idx(struct rwnx_hw *rwnx_hw, int freq)
+ {
+ 	struct ieee80211_supported_band *sband = NULL;
+@@ -196,7 +210,7 @@
+ 
+ #ifdef CONFIG_RWNX_FULLMAC
+ list_for_each_entry(rwnx_vif, &rwnx_hw->vifs, list) {
+-	if (rwnx_vif->vif_index == vif_index) {
++	if (rwnx_vif->vif_index == vif_index && rwnx_vif->sta.tdls_sta) {
+ 		rwnx_vif->sta.tdls_sta->tdls.ps_on = ps_on;
+ 		// Update PS status for the TDLS station
+ 		rwnx_ps_bh_enable(rwnx_hw, rwnx_vif->sta.tdls_sta, ps_on);
+@@ -269,7 +283,7 @@
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
+ #ifdef CONFIG_RWNX_FULLMAC
+-	vif_entry = rwnx_hw->vif_table[vif_idx];
++	vif_entry = rwnx_fw_vif(rwnx_hw, vif_idx);
+ 
+ 	if (vif_entry) {
+ 		goto found_vif;
+@@ -343,7 +357,7 @@
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
+ #ifdef CONFIG_RWNX_FULLMAC
+-vif_entry = rwnx_hw->vif_table[vif_idx];
++vif_entry = rwnx_fw_vif(rwnx_hw, vif_idx);
+ 	if (vif_entry) {
+ 		cfg80211_cqm_rssi_notify(vif_entry->ndev,
+ 			rssi_status ? NL80211_CQM_RSSI_THRESHOLD_EVENT_LOW :
+@@ -366,7 +380,7 @@
+ 
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
+-	vif_entry = rwnx_hw->vif_table[vif_idx];
++	vif_entry = rwnx_fw_vif(rwnx_hw, vif_idx);
+ 	if (vif_entry) {
+ 		cfg80211_cqm_pktloss_notify(vif_entry->ndev, (const u8 *)ind->mac_addr.array,
+ 									ind->num_packets, GFP_ATOMIC);
+@@ -386,8 +400,11 @@
+     //RWNX_DBG(RWNX_FN_ENTRY_STR);
+     //printk("%s\n", __func__);
+ 
+-    if(pulses->cnt == 0) {
+-		printk("cnt error\n");
++    /* idx selects one of the two detector chains, cnt the entries of pulse[] */
++    if(pulses->cnt == 0 || pulses->cnt > ARRAY_SIZE(pulses->pulse) ||
++       pulses->idx >= ARRAY_SIZE(rwnx_hw->radar.pulses)) {
++		pr_warn_ratelimited("aic8800: bad radar pulse indication (idx %u, cnt %u)\n",
++				    pulses->idx, pulses->cnt);
+ 		return -1;
+     }
+ 
+@@ -711,11 +728,15 @@
+ 												  struct ipc_e2a_msg *msg)
+ {
+ 	struct me_tkip_mic_failure_ind *ind = (struct me_tkip_mic_failure_ind *)msg->param;
+-	struct rwnx_vif *rwnx_vif = rwnx_hw->vif_table[ind->vif_idx];
+-	struct net_device *dev = rwnx_vif->ndev;
++	struct rwnx_vif *rwnx_vif = rwnx_fw_vif(rwnx_hw, ind->vif_idx);
++	struct net_device *dev;
+ 
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
++	if (!rwnx_vif || !rwnx_vif->ndev)
++		return 0;
++	dev = rwnx_vif->ndev;
++
+ 	cfg80211_michael_mic_failure(dev, (u8 *)&ind->addr, (ind->ga ? NL80211_KEYTYPE_GROUP :
+ 								 NL80211_KEYTYPE_PAIRWISE), ind->keyid,
+ 								 (u8 *)&ind->tsc, GFP_ATOMIC);
+@@ -758,14 +779,33 @@
+ 	/* indexes come from the firmware; the vif may be gone already */
+ 	if (ind->vif_idx >= NX_VIRT_DEV_MAX + NX_REMOTE_STA_MAX)
+ 		return 0;
+-	rwnx_vif = rwnx_hw->vif_table[ind->vif_idx];
++	rwnx_vif = rwnx_fw_vif(rwnx_hw, ind->vif_idx);
+ 	if (!rwnx_vif)
+ 		return 0;
++	dev = rwnx_vif->ndev;
+ 	if (ind->status_code == 0 &&
+ 	    (ind->ap_idx >= NX_VIRT_DEV_MAX + NX_REMOTE_STA_MAX ||
+-	     !ieee80211_get_channel(rwnx_hw->wiphy, ind->center_freq)))
++	     !ieee80211_get_channel(rwnx_hw->wiphy, ind->center_freq))) {
++		/* We cannot use this "success", but cfg80211 is waiting for an
++		 * answer to its connect request: without one the state stays
++		 * CONNECTING and every scan is refused until user space gives up. */
++		pr_warn_ratelimited("aic8800: unusable connect indication (ap_idx %u, freq %u)\n",
++				    ind->ap_idx, ind->center_freq);
++		atomic_set(&rwnx_vif->drv_conn_state, (int)RWNX_DRV_STATUS_DISCONNECTED);
++		if (dev && rwnx_vif->up)
++			cfg80211_connect_result(dev, (const u8 *)ind->bssid.array, NULL, 0, NULL, 0,
++						WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_ATOMIC);
+ 		return 0;
+-	dev = rwnx_vif->ndev;
++	}
++
++	/* Both IE blocks live in assoc_ie_buf; cfg80211 copies them out by
++	 * these lengths, so they must not reach past it. */
++	if ((u32)ind->assoc_req_ie_len + ind->assoc_rsp_ie_len > sizeof(ind->assoc_ie_buf)) {
++		pr_warn_ratelimited("aic8800: connect indication with bad IE lengths (%u + %u)\n",
++				    ind->assoc_req_ie_len, ind->assoc_rsp_ie_len);
++		ind->assoc_req_ie_len = 0;
++		ind->assoc_rsp_ie_len = 0;
++	}
+ 
+ 	/* Retrieve IE addresses and lengths */
+ 	req_ie = (const u8 *)ind->assoc_ie_buf;
+@@ -799,7 +839,8 @@
+ 		if (!rwnx_hw->mod_params->ht_on)
+ 			chandef.width = NL80211_CHAN_WIDTH_20_NOHT;
+ 		else
+-			chandef.width = chnl2bw[ind->width];//[ind->chan.type];
++			/* chnl2bw[] has five entries */
++			chandef.width = chnl2bw[ind->width <= PHY_CHNL_BW_80P80 ? ind->width : PHY_CHNL_BW_20];//[ind->chan.type];
+ 		chandef.center_freq1 = ind->center_freq1;//ind->chan.center1_freq;
+ 		chandef.center_freq2 = ind->center_freq2;//ind->chan.center2_freq;
+ 		rwnx_chanctx_link(rwnx_vif, ind->ch_idx, &chandef);
+@@ -865,9 +906,11 @@
+ 		// monitor interface channel context is always the same as the STA interface.
+ 		// This doesn't work with 2 STA interfaces but we don't want to support it.
+ 		if (rwnx_hw->monitor_vif != RWNX_INVALID_VIF) {
+-			struct rwnx_vif *rwnx_mon_vif = rwnx_hw->vif_table[rwnx_hw->monitor_vif];
+-			rwnx_chanctx_unlink(rwnx_mon_vif);
+-			rwnx_chanctx_link(rwnx_mon_vif, ind->ch_idx, NULL);
++			struct rwnx_vif *rwnx_mon_vif = rwnx_fw_vif(rwnx_hw, rwnx_hw->monitor_vif);
++			if (rwnx_mon_vif) {
++				rwnx_chanctx_unlink(rwnx_mon_vif);
++				rwnx_chanctx_link(rwnx_mon_vif, ind->ch_idx, NULL);
++			}
+ 		}
+ #endif
+ 		atomic_set(&rwnx_vif->drv_conn_state, (int)RWNX_DRV_STATUS_CONNECTED);
+@@ -954,7 +997,7 @@
+ 											struct ipc_e2a_msg *msg)
+ {
+ 	struct sm_disconnect_ind *ind = (struct sm_disconnect_ind *)msg->param;
+-	struct rwnx_vif *rwnx_vif = rwnx_hw->vif_table[ind->vif_idx];
++	struct rwnx_vif *rwnx_vif = rwnx_fw_vif(rwnx_hw, ind->vif_idx);
+ 	struct net_device *dev;
+ #ifdef AICWF_RX_REORDER
+ 	struct reord_ctrl_info *reord_info, *tmp;
+@@ -1062,7 +1105,7 @@
+ 	struct sm_external_auth_required_ind *ind =
+ 		(struct sm_external_auth_required_ind *)msg->param;
+ 	struct rwnx_vif *rwnx_vif = ind->vif_idx < NX_VIRT_DEV_MAX ?
+-		rwnx_hw->vif_table[ind->vif_idx] : NULL;
++		rwnx_fw_vif(rwnx_hw, ind->vif_idx) : NULL;
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0) || defined(CONFIG_WPA3_FOR_OLD_KERNEL)
+ 	struct net_device *dev;
+ 	struct cfg80211_external_auth_params params;
+@@ -1105,7 +1148,7 @@
+ 											   struct ipc_e2a_msg *msg)
+ {
+ 	struct mesh_path_create_cfm *cfm = (struct mesh_path_create_cfm *)msg->param;
+-	struct rwnx_vif *rwnx_vif = rwnx_hw->vif_table[cfm->vif_idx];
++	struct rwnx_vif *rwnx_vif = rwnx_fw_vif(rwnx_hw, cfm->vif_idx);
+ 
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
+@@ -1122,11 +1165,14 @@
+ 											   struct ipc_e2a_msg *msg)
+ {
+ 	struct mesh_peer_update_ind *ind = (struct mesh_peer_update_ind *)msg->param;
+-	struct rwnx_vif *rwnx_vif = rwnx_hw->vif_table[ind->vif_idx];
+-	struct rwnx_sta *rwnx_sta = &rwnx_hw->sta_table[ind->sta_idx];
++	struct rwnx_vif *rwnx_vif = rwnx_fw_vif(rwnx_hw, ind->vif_idx);
++	struct rwnx_sta *rwnx_sta = rwnx_fw_sta(rwnx_hw, ind->sta_idx);
+ 
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
++	if (!rwnx_vif || !rwnx_sta)
++		return 1;
++
+ 	if ((ind->vif_idx >= (NX_VIRT_DEV_MAX + NX_REMOTE_STA_MAX)) ||
+ 		(rwnx_vif && (RWNX_VIF_TYPE(rwnx_vif) != NL80211_IFTYPE_MESH_POINT)) ||
+ 		(ind->sta_idx >= NX_REMOTE_STA_MAX))
+@@ -1221,12 +1267,15 @@
+ 											   struct ipc_e2a_msg *msg)
+ {
+ 	struct mesh_path_update_ind *ind = (struct mesh_path_update_ind *)msg->param;
+-	struct rwnx_vif *rwnx_vif = rwnx_hw->vif_table[ind->vif_idx];
++	struct rwnx_vif *rwnx_vif = rwnx_fw_vif(rwnx_hw, ind->vif_idx);
+ 	struct rwnx_mesh_path *mesh_path;
+ 	bool found = false;
+ 
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
++	if (!rwnx_vif || !rwnx_fw_sta(rwnx_hw, ind->nhop_sta_idx))
++		return 1;
++
+ 	if (ind->vif_idx >= (NX_VIRT_DEV_MAX + NX_REMOTE_STA_MAX))
+ 		return 1;
+ 
+@@ -1287,12 +1336,15 @@
+ 											   struct ipc_e2a_msg *msg)
+ {
+ 	struct mesh_proxy_update_ind *ind = (struct mesh_proxy_update_ind *)msg->param;
+-	struct rwnx_vif *rwnx_vif = rwnx_hw->vif_table[ind->vif_idx];
++	struct rwnx_vif *rwnx_vif = rwnx_fw_vif(rwnx_hw, ind->vif_idx);
+ 	struct rwnx_mesh_proxy *mesh_proxy;
+ 	bool found = false;
+ 
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
++	if (!rwnx_vif)
++		return 1;
++
+ 	if (ind->vif_idx >= (NX_VIRT_DEV_MAX + NX_REMOTE_STA_MAX))
+ 		return 1;
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -3052,6 +3052,12 @@
+ 	error = rwnx_send_me_sta_add(rwnx_hw, params, mac, rwnx_vif->vif_index, &me_sta_add_cfm);
+ 	if (error)
+ 		return error;
++	/* the station index is used on sta_table[] below */
++	if (me_sta_add_cfm.status == CO_OK &&
++	    me_sta_add_cfm.sta_idx >= ARRAY_SIZE(rwnx_hw->sta_table)) {
++		rwnx_hw->adding_sta = false;
++		return -EIO;
++	}
+ 
+ 	// Check the status
+ 	switch (me_sta_add_cfm.status) {
+@@ -3536,6 +3542,12 @@
+ 			error = rwnx_send_me_sta_add(rwnx_hw, params, mac, rwnx_vif->vif_index, &me_sta_add_cfm);
+ 			if (error)
+ 				return error;
++			/* the station index is used on sta_table[] below */
++			if (me_sta_add_cfm.status == CO_OK &&
++			    me_sta_add_cfm.sta_idx >= ARRAY_SIZE(rwnx_hw->sta_table)) {
++				rwnx_hw->adding_sta = false;
++				return -EIO;
++			}
+ 
+ 			// Check the status
+ 			switch (me_sta_add_cfm.status) {
+@@ -3693,6 +3705,12 @@
+ 	error = rwnx_send_apm_start_req(rwnx_hw, rwnx_vif, settings, &apm_start_cfm);
+ 	if (error)
+ 		goto end;
++	/* the broadcast/multicast station index is used on sta_table[] below */
++	if (apm_start_cfm.status == CO_OK &&
++	    apm_start_cfm.bcmc_idx >= ARRAY_SIZE(rwnx_hw->sta_table)) {
++		error = -EIO;
++		goto end;
++	}
+ 
+ 	// Check the status
+ 	switch (apm_start_cfm.status) {
+@@ -3811,7 +3829,7 @@
+ 	struct rwnx_hw *rwnx_hw = wiphy_priv(wiphy);
+ 	struct rwnx_vif *vif = netdev_priv(dev);
+ 	struct rwnx_bcn *bcn = &vif->ap.bcn;
+-	struct rwnx_ipc_buf buf;
++	struct rwnx_ipc_buf buf = { 0 };
+ 	u8 *bcn_buf;
+ 	int error = 0;
+ 	//elem.dma_addr = 0;
+@@ -3957,7 +3975,7 @@
+ 		mon_chandef.chan = ieee80211_get_channel(wiphy, cfm.chan.prim20_freq);
+ 		mon_chandef.center_freq1 = cfm.chan.center1_freq;
+ 		mon_chandef.center_freq2 = cfm.chan.center2_freq;
+-		mon_chandef.width =  chnl2bw[cfm.chan.type];
++		mon_chandef.width =  chnl2bw[cfm.chan.type <= PHY_CHNL_BW_80P80 ? cfm.chan.type : PHY_CHNL_BW_20];
+ 		rwnx_chanctx_link(rwnx_vif, cfm.chan_index, &mon_chandef);
+ 	}
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_debugfs.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_debugfs.c
+@@ -1856,6 +1856,9 @@
+ 	no_samples = me_rc_stats_cfm.no_samples;
+ 	if (no_samples == 0)
+ 		return 0;
++	/* size of rate_stats[]/tp[] in the confirm, which is on our stack */
++	if (no_samples > RC_MAX_N_SAMPLE)
++		no_samples = RC_MAX_N_SAMPLE;
+ 
+ 	bufsz = no_samples * LINE_MAX_SZ + 500;
+ 
+@@ -1877,7 +1880,7 @@
+ 
+ 		if (me_rc_stats_cfm.sw_retry_step != 0) {
+ 			len += scnprintf(&st[i].line[len], LINE_MAX_SZ - len,  "%c",
+-					me_rc_stats_cfm.retry_step_idx[me_rc_stats_cfm.sw_retry_step] == i ? '*' : ' ');
++					me_rc_stats_cfm.retry_step_idx[me_rc_stats_cfm.sw_retry_step & 3] == i ? '*' : ' ');
+ 		} else {
+ 			len += scnprintf(&st[i].line[len], LINE_MAX_SZ - len, " ");
+ 		}
+@@ -2199,7 +2202,7 @@
+ 
+ 	ridx = rwnx_debugfs->rc_read;
+ 	sta_idx = rwnx_debugfs->rc_sta[ridx];
+-	if (sta_idx > (NX_REMOTE_STA_MAX + NX_VIRT_DEV_MAX)) {
++	if (sta_idx >= (NX_REMOTE_STA_MAX + NX_VIRT_DEV_MAX)) {
+ 		WARN(1, "Invalid sta index %d", sta_idx);
+ 		return;
+ 	}
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_debugfs.h
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_debugfs.h
+@@ -162,8 +162,10 @@
+ 	uint8_t rc_write;
+ 	uint8_t rc_read;
+ 	struct dentry *dir_rc;
+-	struct dentry *dir_sta[NX_REMOTE_STA_MAX];
+-	int rc_config[NX_REMOTE_STA_MAX];
++	/* indexed by station index, which also covers the per-interface
++	 * broadcast/multicast stations after the NX_REMOTE_STA_MAX real ones */
++	struct dentry *dir_sta[NX_REMOTE_STA_MAX + NX_VIRT_DEV_MAX];
++	int rc_config[NX_REMOTE_STA_MAX + NX_VIRT_DEV_MAX];
+ 	struct list_head rc_config_save;
+ #endif
+ };
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aic_vendor.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aic_vendor.c
+@@ -287,8 +287,9 @@
+ 	for (i = 0; i < rwnx_band_2GHz->n_channels; i++)
+ 		channel_list[i] = rwnx_band_2GHz->channels[i].center_freq;
+ 
++	/* the 5 GHz channels start at index 0 of their own table */
+ 	for (; rwnx_hw->band_5g_support && i < num_channels; i++)
+-		channel_list[i] = rwnx_band_5GHz->channels[i].center_freq;
++		channel_list[i] = rwnx_band_5GHz->channels[i - rwnx_band_2GHz->n_channels].center_freq;
+ 
+ 	payload = sizeof(num_channels) + sizeof(int) * num_channels + 4;
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_platform.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_platform.c
+@@ -1807,24 +1807,27 @@
+         }
+ 
+         //Fill data to command and value
++        /* command[] and value[] are on the stack and the lines come from a
++         * file: characters that do not fit are dropped, and the last
++         * byte stays 0 so that both remain strings */
+         if (parse_state == PRINT) {
+             command[0] = 0x01;
+-            value[char_counter] = buffer[i];
+-            char_counter++;
++            if (char_counter < (int)sizeof(value) - 1)
++                value[char_counter++] = buffer[i];
+         } else if (parse_state == CMD) {
+             if (command[0] != 0 && buffer[i] == '=') {
+                 parse_state = GET_VALUE;
+                 char_counter = 0;
+                 continue;
+             }
+-            command[char_counter] = buffer[i];
+-            char_counter++;
++            if (char_counter < (int)sizeof(command) - 1)
++                command[char_counter++] = buffer[i];
+         } else if (parse_state == GET_VALUE) {
+             if(buffer[i] != 0x2D && (buffer[i] < 0x30 || buffer[i] > 0x39)) {
+                 continue;
+             }
+-            value[char_counter] = buffer[i];
+-            char_counter++;
++            if (char_counter < (int)sizeof(value) - 1)
++                value[char_counter++] = buffer[i];
+         }
+     }
+ }
+@@ -3761,9 +3764,11 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if(rwnx_hw->pcidev->chip_id == PRODUCT_ID_AIC8800D80)
+-		patch_config(rwnx_hw);
+-	else {
++	if(rwnx_hw->pcidev->chip_id == PRODUCT_ID_AIC8800D80) {
++		/* do not start the firmware on a half-written patch table */
++		if (patch_config(rwnx_hw))
++			return -EIO;
++	} else {
+ 		// tbd
+ 	}
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_mod_params.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_mod_params.c
+@@ -368,7 +368,8 @@
+ 	AICWFDBG(LOGINFO, "%s set ccode:%s \r\n", __func__, alpha2);
+ 	idx = 0;
+ 
+-	while (reg_regdb[idx] && idx < reg_regdb_size){
++	/* bound first: the table is not NULL terminated */
++	while (idx < reg_regdb_size && reg_regdb[idx]){
+ 		if((reg_regdb[idx]->alpha2[0] == alpha2[0]) &&
+ 			(reg_regdb[idx]->alpha2[1] == alpha2[1])){
+ 			memcpy(country_code, alpha2, 2);
