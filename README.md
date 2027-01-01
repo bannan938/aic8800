@@ -29,6 +29,11 @@ untouched vendor sources in `src/`, exactly like upstream does it.
 | `fix-pcie-cfg80211-2` | Error paths of the wiphy set-up, a watchdog for scans the firmware never finishes, locking of scan and remain-on-channel state. |
 | `fix-pcie-private-commands-2` | Missing argument-count checks in private commands, netlink attribute validation in the keep-alive vendor command. |
 | `fix-aic_btusb-probe-resume` | Probe error paths, controller re-initialisation after a reset-resume, sleeping instead of busy-waiting, opt-in wideband speech (`enable_wbs=1`). |
+| `fix-pcie-resume-teardown` | The resume handler read device memory outside the mapped BAR on single-BAR cards (the machine never came back from suspend); resume sequence and teardown ordering. |
+| `fix-pcie-untrusted-input-data-path` | Lengths and indices from the air and from the device in the RX path, the DHCP/ARP-offload hook and the TCP-ACK filter; several cases where the code did not do what it said (TCP-ACK filter, late-frame handling, orphan fragments). |
+| `fix-pcie-untrusted-input-control-path` | Firmware confirms limited to the size of the caller's buffer, beacon length, range-checked interface/station lookups in all firmware message handlers, configuration file parser. |
+| `fix-usb-private-command-capability` | USB driver: the private command ioctl (RF test, eFuse writes) was open to every local user. |
+| `fix-aic_btusb-tx-in-flight` | Autosuspend accounting after a failed deferred transmit. |
 
 Three of upstream's USB patches had LF hunks for CRLF source files and were
 rejected by GNU patch 2.8; their hunks now carry the line endings of the files
@@ -140,7 +145,7 @@ x86-64, Secure Boot off.
 | Cold boot: both modules load, Wi-Fi connects, controller present | works |
 | Modules signed by DKMS | works |
 | Boot with Secure Boot enabled and the key enrolled | not tested |
-| Suspend/resume | **does not work reliably**: the test machine did not come back from an idle suspend (see the issue tracker) |
+| Suspend/resume | **did not work**: the machine never came back, because of an invalid memory access in the resume handler. That is fixed in `fix-pcie-resume-teardown`, but suspend has not been tried again since, so treat it as untested |
 | Bluetooth pairing, A2DP playback (SBC) to a headset | works |
 | Bluetooth HFP/HSP with CVSD (headset microphone and playback) | works with `aic_btusb`; fails with the generic `btusb` (every SCO frame is rejected) |
 | Bluetooth HFP with mSBC (wideband speech) | not available, also with `enable_wbs=1` |
@@ -149,9 +154,22 @@ x86-64, Secure Boot off.
 | Module reload, and sysfs unbind/bind without reload | works |
 | USB dongles | builds (7.2, 7.3); not run |
 
-Throughput on the test machine is 230-300 Mbit/s of TCP download on an
+Throughput on the test machine is 230-330 Mbit/s of TCP download on an
 80 MHz HE link (1 spatial stream, PHY rate 450-480 Mbit/s), and 170-260
 Mbit/s while an A2DP stream is playing.
+
+### Code review
+
+The PCIe driver and `aic_btusb` have been through three review passes, each
+split over the bus/platform code, the data path and the control path:
+memory safety (with `gcc -fanalyzer` on top), functional correctness ("does
+it do what it says"), and a search for deliberately malicious code. The last
+one found nothing that looks like a backdoor: no kernel sockets, no program
+execution, no file writes, no hidden triggers in received traffic, no
+hard-coded addresses or keys; the built modules import none of the kernel
+functions such code would need. What it cannot cover is the binary firmware,
+which runs on the card, sees all traffic, and is a PCIe bus master. Findings
+that were confirmed are fixed in the patches above; the rest are open issues.
 
 ### Which driver has the Bluetooth function
 
