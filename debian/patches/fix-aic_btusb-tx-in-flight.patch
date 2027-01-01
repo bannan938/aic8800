@@ -1,0 +1,22 @@
+Description: aic_btusb: count only submitted frames as in flight
+ play_deferred() incremented tx_in_flight also when submitting the deferred
+ URB failed. Nothing decrements it for such a frame, so from then on every
+ autosuspend attempt was refused as busy.
+Forwarded: no
+---
+--- a/src/USB/driver_fw/drivers/aic_btusb/aic_btusb.c
++++ b/src/USB/driver_fw/drivers/aic_btusb/aic_btusb.c
+@@ -5367,10 +5367,11 @@
+             usb_unanchor_urb(urb);
+         } else {
+             usb_mark_last_busy(data->udev);
++            /* only a frame that went out is in flight: counting the
++             * failed ones makes every later autosuspend report busy */
++            data->tx_in_flight++;
+         }
+         usb_free_urb(urb);
+-
+-        data->tx_in_flight++;
+     }
+     /* called under spin_lock_irq(): no delay here */
+     usb_scuttle_anchored_urbs(&data->deferred);
