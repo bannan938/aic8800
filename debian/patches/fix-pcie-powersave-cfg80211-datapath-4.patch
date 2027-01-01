@@ -1,0 +1,381 @@
+Description: PCIe: power save control, cfg80211 answers, data path and memory fixes
+ * set_power_mgmt is implemented again: the vendor had compiled the handler
+   out, so "iw ... set power_save" failed and power save could not be
+   controlled. The firmware request exists and is confirmed; ps_on=0 keeps
+   power save off.
+ * disconnect returns ENETDOWN instead of success when the request cannot be
+   sent (bus down); get_key returns EOPNOTSUPP instead of -1; set_tx_power
+   skips interfaces that are not up; a failed roam is reported with a valid
+   reason code; get_station reports stream count and guard interval.
+ * RX: frames with neither DS bit set keep their addresses; the reorder
+   timer is restarted when the window moves; fragments are keyed by their
+   sender; A-MSDUs count in the rate statistics; TX byte counters include
+   the Ethernet header like the RX counters.
+ * Frames waiting in a reorder buffer for an interface that goes down are
+   dropped instead of being delivered to a freed net_device later; the DMA
+   completion counter comparison survives a 16-bit wrap.
+Author: bannan938 <127300889+bannan938@users.noreply.github.com>
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie_api.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_pcie_api.c
+@@ -175,9 +175,11 @@
+ #endif
+         rd = readl(adev->emb_hdma + lli_off);
+         LOG_INFO("    aic dma cnt = %x", rd);
+-    } while((rd < lli_tar) && (k < 500 * num));
++    /* the counter is compared modulo 16 bits, like lli_tar: the number of
++     * entries done since lli_old, whatever the counter width or a wrap */
++    } while(((u16)(rd - lli_old) < num) && (k < 500 * num));
+ 
+-    if(rd == lli_tar)
++    if((u16)rd == lli_tar)
+     {
+         LOG_INFO("    aic dma done, dma irq success, lli_cnt %d -> %d(%d)", lli_old, rd, lli_tar);
+         return 0;
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -1440,6 +1440,18 @@
+ 	rwnx_hw->vif_started--;
+ 	spin_unlock_bh (&rwnx_hw->cb_lock);
+ 
++#if defined (AICWF_PCIE_SUPPORT) && defined (AICWF_RX_REORDER)
++	/* vif_table[] no longer leads to this interface; once the RX tasklet
++	 * has finished its current run no new frame can be queued for it, so
++	 * what still waits in the reorder buffers can be dropped for good. */
++	if (pcidev != NULL && pcidev->rx_priv != NULL)
++		{
++			tasklet_disable (&rwnx_hw->task);
++			reord_flush_vif (pcidev->rx_priv, rwnx_vif);
++			tasklet_enable (&rwnx_hw->task);
++		}
++#endif
++
+ 	if (rwnx_hw->vif_started == 0)
+ 		{
+ 			/* This also lets both ipc sides remain in sync before resetting */
+@@ -2717,7 +2729,8 @@
+ {
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
+-	return -1;
++	/* the key sequence counter cannot be read back from the firmware */
++	return -EOPNOTSUPP;
+ }
+ 
+ 
+@@ -2965,6 +2978,13 @@
+ #endif
+ 	switch (atomic_read(&rwnx_vif->drv_conn_state)) {
+ 	case RWNX_DRV_STATUS_CONNECTED:
++#ifdef AICWF_PCIE_SUPPORT
++		/* rwnx_send_msg() drops the request in these states and still
++		 * returns 0. No disconnect indication would follow, so do not
++		 * claim the request is under way. */
++		if (rwnx_hw->pcidev->bus_if->state == BUS_DOWN_ST || rwnx_hw->pci_suspending)
++			return -ENETDOWN;
++#endif
+ 		atomic_set(&rwnx_vif->drv_conn_state, RWNX_DRV_STATUS_DISCONNECTING);
+ 		key_flag = true;
+ 		return rwnx_send_sm_disconnect_req(rwnx_hw, rwnx_vif, reason_code);
+@@ -4101,9 +4121,14 @@
+ 
+ 	if (wdev) {
+ 		vif = container_of(wdev, struct rwnx_vif, wdev);
++		/* vif_index only names a firmware interface while the vif is up */
++		if (!vif->up)
++			return -ENETDOWN;
+ 		res = rwnx_send_set_power(rwnx_hw, vif->vif_index, pwr, NULL);
+ 	} else {
+ 		list_for_each_entry(vif, &rwnx_hw->vifs, list) {
++			if (!vif->up)
++				continue;
+ 			res = rwnx_send_set_power(rwnx_hw, vif->vif_index, pwr, NULL);
+ 			if (res)
+ 				break;
+@@ -4137,7 +4162,6 @@
+     return res;
+ }
+ 
+-#if 0
+ /**
+  * @set_power_mgmt: set the power save to one of those two modes:
+  *  Power-save off
+@@ -4147,15 +4171,15 @@
+ 										struct net_device *dev,
+ 										bool enabled, int timeout)
+ {
+-#if 0
+ 	struct rwnx_hw *rwnx_hw = wiphy_priv(wiphy);
+ 	u8 ps_mode;
+ 
+ 	RWNX_DBG(RWNX_FN_ENTRY_STR);
+-	if (timeout >= 0)
+-		netdev_info(dev, "Ignore timeout value %d", timeout);
+ 
+-	if (!(rwnx_hw->version_cfm.features & BIT(MM_FEAT_PS_BIT)))
++	/* ps_on=0 on the module command line keeps power save off whatever
++	 * user space asks for */
++	if (!(rwnx_hw->version_cfm.features & BIT(MM_FEAT_PS_BIT)) ||
++	    !rwnx_hw->mod_params->ps_on)
+ 		enabled = false;
+ 
+ 	if (enabled) {
+@@ -4167,14 +4191,7 @@
+ 	}
+ 
+ 	return rwnx_send_me_set_ps_mode(rwnx_hw, ps_mode);
+-#else
+-	/* TODO
+-	 * Add handle in the feature!
+-	 */
+-	return 0;
+-#endif
+ }
+-#endif
+ static int rwnx_cfg80211_set_txq_params(struct wiphy *wiphy, struct net_device *dev,
+ 										struct ieee80211_txq_params *params)
+ {
+@@ -5078,14 +5095,18 @@
+ 	struct rwnx_sta_stats *stats = &sta->stats;
+ 	struct rx_vector_1 *rx_vect1 = &stats->last_rx.rx_vect1;
+ 	union rwnx_rate_ctrl_info *rate_info;
++	union rwnx_mcs_index *tx_mcs;
+ 	struct mm_get_sta_info_cfm cfm = {0};
+ 	bool tx_rate_known = true, rx_rate_known = true;
++	u8 tx_nss = 1;
+ 
+ 	/* on failure cfm would be stack garbage */
+ 	if (rwnx_send_get_sta_info_req(vif->rwnx_hw, sta->sta_idx, &cfm))
+ 		return -EIO;
+ 	sinfo->tx_failed = cfm.txfailed;
+ 	rate_info = (union rwnx_rate_ctrl_info *)&cfm.rate_info;
++	/* mcsIndexTx carries MCS and stream count, see print_rate_from_cfg() */
++	tx_mcs = (union rwnx_mcs_index *)&cfm.rate_info;
+ 
+ 	AICWFDBG(LOGDEBUG, "%s ModTx:%d TxIndex:%d ModRx:%d RxHTIndex:%d RxVHTIndex:%d RxHEIndex:%d RSSI:%d \r\n", __func__,
+ 		rate_info->formatModTx, rate_info->mcsIndexTx, rx_vect1->format_mod,
+@@ -5107,18 +5128,27 @@
+ 	case FORMATMOD_HT_MF:
+ 	case FORMATMOD_HT_GF:
+ 		sinfo->txrate.flags = RATE_INFO_FLAGS_MCS;
++		if (rate_info->giAndPreTypeTx & 1)
++			sinfo->txrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+ 		sinfo->txrate.mcs = rate_info->mcsIndexTx;
+ 		break;
+ 	case FORMATMOD_VHT:
+ 		sinfo->txrate.flags = RATE_INFO_FLAGS_VHT_MCS;
+-		sinfo->txrate.mcs = rate_info->mcsIndexTx;
++		if (rate_info->giAndPreTypeTx & 1)
++			sinfo->txrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
++		sinfo->txrate.mcs = tx_mcs->vht.mcs;
++		tx_nss = tx_mcs->vht.nss + 1;
+ 		break;
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
+ 	case FORMATMOD_HE_MU:
+ 	case FORMATMOD_HE_SU:
+ 	case FORMATMOD_HE_ER:
+ 		sinfo->txrate.flags = RATE_INFO_FLAGS_HE_MCS;
+-		sinfo->txrate.mcs = rate_info->mcsIndexTx;
++		sinfo->txrate.mcs = tx_mcs->he.mcs;
++		tx_nss = tx_mcs->he.nss + 1;
++		/* 0.8, 1.6, 3.2 us, in the order of enum nl80211_he_gi */
++		if (rate_info->giAndPreTypeTx <= NL80211_RATE_INFO_HE_GI_3_2)
++			sinfo->txrate.he_gi = rate_info->giAndPreTypeTx;
+ 		break;
+ #else
+ 	case FORMATMOD_HE_MU:
+@@ -5158,7 +5188,7 @@
+ 	}
+ #endif
+ 
+-	sinfo->txrate.nss = 1;
++	sinfo->txrate.nss = tx_nss;
+ 	sinfo->filled |= BIT(NL80211_STA_INFO_TX_FAILED);
+ 	if (tx_rate_known)
+ 		sinfo->filled |= BIT(NL80211_STA_INFO_TX_BITRATE);
+@@ -5213,6 +5243,7 @@
+ 		if (rx_vect1->vht.short_gi)
+ 			sinfo->rxrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+ 		sinfo->rxrate.mcs = rx_vect1->vht.mcs;
++		sinfo->rxrate.nss = rx_vect1->vht.nss + 1;
+ 		break;
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
+ 	case FORMATMOD_HE_MU:
+@@ -5221,6 +5252,7 @@
+ 	case FORMATMOD_HE_ER:
+ 		sinfo->rxrate.flags = RATE_INFO_FLAGS_HE_MCS;
+ 		sinfo->rxrate.mcs = rx_vect1->he.mcs;
++		sinfo->rxrate.nss = rx_vect1->he.nss + 1;
+ 		sinfo->rxrate.he_gi = rx_vect1->he.gi_type;
+ 		sinfo->rxrate.he_dcm = rx_vect1->he.dcm;
+ 		break;
+@@ -5824,7 +5856,7 @@
+ 	.set_txq_params = rwnx_cfg80211_set_txq_params,
+ 	.set_tx_power = rwnx_cfg80211_set_tx_power,
+ 	.get_tx_power = rwnx_cfg80211_get_tx_power,
+-//	.set_power_mgmt = rwnx_cfg80211_set_power_mgmt,
++	.set_power_mgmt = rwnx_cfg80211_set_power_mgmt,
+ 	.get_station = rwnx_cfg80211_get_station,
+ 	.remain_on_channel = rwnx_cfg80211_remain_on_channel,
+ 	.cancel_remain_on_channel = rwnx_cfg80211_cancel_remain_on_channel,
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_rx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_rx.c
+@@ -939,7 +939,8 @@
+ 	else {
+         if(ind->status_code != 0){
+             AICWFDBG(LOGINFO, "%s roaming fail to notify disconnect \r\n", __func__);
+-            cfg80211_disconnected(dev, 0, NULL, 0,1, GFP_ATOMIC);
++            /* 0 is not a reason code; nothing was received from the AP */
++            cfg80211_disconnected(dev, WLAN_REASON_UNSPECIFIED, NULL, 0,1, GFP_ATOMIC);
+         }else{
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
+     		struct cfg80211_roam_info info;
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.c
+@@ -2039,6 +2039,39 @@
+ 	kfree(reord_info);
+ }
+ 
++/*
++ * Drop the frames that wait in a reorder buffer for an interface that goes
++ * down: they carry a pointer to it (recv_msdu.vif) and would be delivered
++ * to its net_device by the reorder timer. Lock order as in reord_deinit_sta():
++ * stas_reord_lock -> reord_list_lock -> freeq_lock.
++ */
++void reord_flush_vif(struct aicwf_rx_priv *rx_priv, void *vif)
++{
++	struct reord_ctrl_info *reord_info;
++	struct reord_ctrl *preorder_ctrl;
++	struct recv_msdu *req, *next;
++	u8 i;
++
++	spin_lock_bh(&rx_priv->stas_reord_lock);
++	list_for_each_entry(reord_info, &rx_priv->stas_reord_list, list) {
++		for (i = 0; i < 8; i++) {
++			preorder_ctrl = &reord_info->preorder_ctrl[i];
++			spin_lock_bh(&preorder_ctrl->reord_list_lock);
++			list_for_each_entry_safe(req, next, &preorder_ctrl->reord_list, reord_pending_list) {
++				if (req->vif != vif)
++					continue;
++				list_del_init(&req->reord_pending_list);
++				if (req->pkt != NULL)
++					kfree_skb_list(req->pkt);
++				req->pkt = NULL;
++				reord_rxframe_free(&rx_priv->freeq_lock, &rx_priv->rxframes_freequeue, &req->rxframe_list);
++			}
++			spin_unlock_bh(&preorder_ctrl->reord_list_lock);
++		}
++	}
++	spin_unlock_bh(&rx_priv->stas_reord_lock);
++}
++
+ static void reord_deliver_skb(struct rwnx_vif *rwnx_vif, struct sk_buff *skb)
+ {
+ 	rwnx_vif->net_stats.rx_packets++;
+@@ -2262,6 +2295,7 @@
+ 	struct reord_ctrl_info *reord_info;
+ 	struct rwnx_vif *rwnx_vif = (struct rwnx_vif *)rx_priv->rwnx_vif;
+ 	struct ethhdr *eh = (struct ethhdr *)(skb->data);
++	u16 prev_ind_sn;
+ 
+ 	if (rwnx_vif == NULL || skb->len <= 14) {
+ 		kfree_skb_list(skb);
+@@ -2324,6 +2358,7 @@
+ 		preorder_ctrl->rx_priv = rx_priv;
+ 	}
+ 
++	prev_ind_sn = preorder_ctrl->ind_sn;
+ 	if (reord_need_check(preorder_ctrl, pframe->seq_num)) {
+ 		/* Late RTP (real-time media) is useless to the receiver and is
+ 		 * dropped; everything else that is late is delivered. The test
+@@ -2361,7 +2396,11 @@
+ 	}
+ 
+ 	if (reord_rxframes_process(rx_priv, preorder_ctrl, false) == true) {
+-		if (!timer_pending(&preorder_ctrl->reord_timer)) {
++		/* The timer bounds the wait for the hole at ind_sn. When ind_sn
++		 * moved, what is left waits for another hole, which is new:
++		 * give it the full time instead of what the old one left. */
++		if (!timer_pending(&preorder_ctrl->reord_timer) ||
++		    preorder_ctrl->ind_sn != prev_ind_sn) {
+ 			mod_timer(&preorder_ctrl->reord_timer, jiffies + msecs_to_jiffies(reorder_timeout/*REORDER_UPDATE_TIME*/));
+ 		}
+ 	} else {
+@@ -2744,6 +2783,9 @@
+ 				} else if ((skb->data[1] & 0x3) == 0x2) { //from ds
+ 					memcpy(ta, &skb->data[16], MAC_ADDR_LEN);
+ 					memcpy(ra, &skb->data[4], MAC_ADDR_LEN);
++				} else if ((skb->data[1] & 0x3) == 0x0) { // direct link (TDLS, IBSS): addr1 = DA, addr2 = SA
++					memcpy(ra, &skb->data[4], MAC_ADDR_LEN);
++					memcpy(ta, &skb->data[10], MAC_ADDR_LEN);
+ 				}
+ 			}
+ #else
+@@ -2753,6 +2795,9 @@
+ 				} else if ((skb->data[1] & 0x3) == 0x2) { //from ds
+ 					memcpy(ta, &skb->data[16], MAC_ADDR_LEN);
+ 					memcpy(ra, &skb->data[4], MAC_ADDR_LEN);
++				} else if ((skb->data[1] & 0x3) == 0x0) { // direct link (TDLS, IBSS): addr1 = DA, addr2 = SA
++					memcpy(ra, &skb->data[4], MAC_ADDR_LEN);
++					memcpy(ta, &skb->data[10], MAC_ADDR_LEN);
+ 			}
+ #endif
+ 
+@@ -2883,6 +2928,10 @@
+ #endif
+ 							skb_pull(skb, len_alligned);
+ 						}
++						/* this path returns before the statistics below */
++						if (hw_rxhdr->flags_sta_idx != RWNX_INVALID_STA)
++							rwnx_rx_statistic(rwnx_hw, hw_rxhdr,
++									  &rwnx_hw->sta_table[hw_rxhdr->flags_sta_idx]);
+ 						dev_kfree_skb(skb);
+ #ifdef AICWF_RX_REORDER
+ 						if (amsdu_head) {
+@@ -2896,8 +2945,10 @@
+ ////Check NETGEAR R7000 router's AMSDU packet format for compliance. end						
+ 			}
+ 
+-			if (hw_rxhdr->flags_dst_idx != RWNX_INVALID_STA)
+-				sta_idx = hw_rxhdr->flags_dst_idx;
++			/* fragments are told apart by who sent them, not by whom
++			 * they are for */
++			if (hw_rxhdr->flags_sta_idx != RWNX_INVALID_STA)
++				sta_idx = hw_rxhdr->flags_sta_idx;
+ 
+ 			if (!hw_rxhdr->flags_need_reord && ((frame_ctrl & MAC_FCTRL_MOREFRAG) || frag_num)) {
+ 				AICWFDBG(LOGDEBUG, "rxfrag:%d,%d,%d,sn=%d,%d\r\n", (frame_ctrl & MAC_FCTRL_MOREFRAG), frag_num, skb->len, seq_num,pull_len);
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.h
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_rx.h
+@@ -393,6 +393,7 @@
+ void reord_rxframe_free(spinlock_t *lock, struct list_head *q, struct list_head *list);
+ struct reord_ctrl_info *reord_init_sta(struct aicwf_rx_priv *rx_priv, const u8 *mac_addr);
+ void reord_deinit_sta(struct aicwf_rx_priv *rx_priv, struct reord_ctrl_info *reord_info);
++void reord_flush_vif(struct aicwf_rx_priv *rx_priv, void *vif);
+ int reord_need_check(struct reord_ctrl *preorder_ctrl, u16 seq_num);
+ int reord_rxframe_enqueue(struct reord_ctrl *preorder_ctrl, struct recv_msdu *prframe);
+ int reord_single_frame_ind(struct aicwf_rx_priv *rx_priv, struct recv_msdu *prframe);
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.c
+@@ -702,6 +702,10 @@
+ 
+ 		sw_txhdr->rwnx_vif->net_stats.tx_packets++;
+ 		sw_txhdr->rwnx_vif->net_stats.tx_bytes += sw_txhdr->frame_len;
++		/* frame_len of a data frame is without the Ethernet header,
++		 * which the RX byte count includes */
++		if (!(sw_txhdr->desc.api.host.flags & TXU_CNTRL_MGMT))
++			sw_txhdr->rwnx_vif->net_stats.tx_bytes += ETH_HLEN;
+ 		rwnx_hw->stats.last_tx = jiffies;
+ 	}
+ 
+@@ -2289,6 +2293,9 @@
+ 	/* Update statistics */
+ 	sw_txhdr->rwnx_vif->net_stats.tx_packets++;
+ 	sw_txhdr->rwnx_vif->net_stats.tx_bytes += sw_txhdr->frame_len;
++	/* as in rwnx_tx_push() */
++	if (!(sw_txhdr->desc.api.host.flags & TXU_CNTRL_MGMT))
++		sw_txhdr->rwnx_vif->net_stats.tx_bytes += ETH_HLEN;
+ 
+ 	/* Release SKBs */
+ #ifdef CONFIG_RWNX_AMSDUS_TX

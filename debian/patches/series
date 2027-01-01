@@ -57,3 +57,5 @@ debug-pcie-pm-markers-selftest.patch
 fix-pcie-suspend-detach.patch
 fix-aic_btusb-wbs-default.patch
 fix-pcie-regulatory-kernel-domain.patch
+fix-pcie-powersave-cfg80211-datapath-4.patch
+fix-aic_btusb-patch-table-bounds.patch

@@ -40,6 +40,8 @@ untouched vendor sources in `src/`, exactly like upstream does it.
 | `debug-pcie-pm-markers-selftest` | Log markers for every suspend/resume stage and a stepwise self-test (`pm_selftest`), see `combo/pm-debug`. |
 | `fix-pcie-suspend-detach` | **Suspend works**: the driver unbinds from the card before the system suspends and binds again after resume (`suspend_detach=1`, default) instead of the vendor's in-place firmware restart, which hung the machine. Firmware files are read through the kernel's firmware loader when `filp_open()` is not usable. |
 | `fix-aic_btusb-wbs-default` | Wideband speech (mSBC) advertised by default. |
+| `fix-pcie-powersave-cfg80211-datapath-4` | Power save can be switched through nl80211 again (`iw dev … set power_save on\|off`; `ps_on=0` forces it off). Honest error returns for a disconnect that cannot be sent and for `get_key`, stream count and guard interval in `get_station`, frames pending in a reorder buffer dropped when their interface goes down, several smaller RX/TX corrections. |
+| `fix-aic_btusb-patch-table-bounds` | Bounds checks in the patch table parser used for DC and D80N USB dongles (build-tested only). |
 | `fix-pcie-regulatory-kernel-domain` | **The card follows the kernel's regulatory domain** (`custregd=0`, default): channel flags and power limits from cfg80211, passive scan and radar flags passed to the firmware. |
 
 Three of upstream's USB patches had LF hunks for CRLF source files and were
@@ -161,6 +163,7 @@ x86-64, Secure Boot off.
 | Boot with Secure Boot enabled and the key enrolled | not tested |
 | Suspend/resume (S3) | works: the interface goes away before suspend and is back a few seconds after resume; the Bluetooth controller restarts with it. The vendor's own suspend/resume callbacks (`suspend_detach=0`) hang the machine and can leave the card answering as `a69c:8820` until the next full power cycle |
 | Regulatory domain (`iw reg set`, world domain, DFS channel as a station) | works |
+| Power save on/off through nl80211 | accepted and confirmed by the firmware, throughput unchanged; the effect on power draw was not measured |
 | Bluetooth pairing, A2DP playback (SBC) to a headset | works |
 | Bluetooth HFP/HSP with CVSD (headset microphone and playback) | works with `aic_btusb`; fails with the generic `btusb` (every SCO frame is rejected) |
 | Bluetooth HFP with mSBC (wideband speech) | works with `aic_btusb` (eSCO, transparent air mode); not judged by ear |
@@ -169,7 +172,7 @@ x86-64, Secure Boot off.
 | Module reload, and sysfs unbind/bind without reload | works |
 | USB dongles | builds (7.2, 7.3); not run |
 
-Throughput on the test machine is 230-330 Mbit/s of TCP download on an
+Throughput on the test machine is 270-345 Mbit/s of TCP download on an
 80 MHz HE link (1 spatial stream, PHY rate 450-480 Mbit/s), and 170-260
 Mbit/s while an A2DP stream is playing.
 
