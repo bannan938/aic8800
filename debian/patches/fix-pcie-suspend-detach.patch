@@ -7,6 +7,10 @@ Description: PCIe: suspend by unbinding from the card, bind again after resume
  driver before the system suspends and binds it again afterwards
  (suspend_detach=1, the default; 0 restores the vendor callbacks).
  probe() refuses a card that does not answer with the ID it was found with.
+ .
+ The bind after resume runs in a kernel worker, where the vendor's
+ filp_open() of the firmware files fails. Both file readers now fall back to
+ the kernel's firmware loader for paths below /lib/firmware.
 Author: bannan938 <127300889+bannan938@users.noreply.github.com>
 Forwarded: no
 ---
@@ -149,3 +153,66 @@ Forwarded: no
  	/* remove() does the teardown for a bound device */
  	pci_unregister_driver(&aicwf_pci_driver);
  }
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_platform.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_platform.c
+@@ -748,6 +748,23 @@
+     /* open the firmware file */
+     fp = filp_open(path, O_RDONLY, 0);
+     if (IS_ERR_OR_NULL(fp)) {
++        /* see aic_load_firmware(): from a kernel worker filp_open() fails,
++         * the firmware loader does not */
++        static const char fwroot[] = "/lib/firmware/";
++        const struct firmware *fw = NULL;
++
++        if (!strncmp(path, fwroot, sizeof(fwroot) - 1) &&
++            !request_firmware(&fw, path + sizeof(fwroot) - 1, NULL)) {
++            if (fw->size > 0 && fw->size < INT_MAX && (buffer = kvzalloc(fw->size + 1, GFP_KERNEL))) {
++                memcpy(buffer, fw->data, fw->size);
++                size = fw->size;
++                release_firmware(fw);
++                __putname(path);
++                *fw_buf = buffer;
++                return size;
++            }
++            release_firmware(fw);
++        }
+         AICWFDBG(LOGERROR, "%s: %s file failed to open\n", __func__, name);
+         *fw_buf = NULL;
+         __putname(path);
+@@ -1963,13 +1980,30 @@
+     /* open the firmware file */
+     fp=filp_open(path, O_RDONLY, 0);
+     if(IS_ERR(fp) || (!fp)){
+-		printk("%s: %s file failed to open\n", __func__, name);
+-		if(IS_ERR(fp)){
+-			printk("is_Err\n");
+-		}
+-		if((!fp)){
+-			printk("null\n");
++		/*
++		 * filp_open() resolves the path in the context of the caller.
++		 * That works when modprobe or a sysfs write runs the probe; from
++		 * a kernel worker (the bind after resume) it fails. The firmware
++		 * loader reads from the initial namespace whoever asks, so use it
++		 * for anything below /lib/firmware.
++		 */
++		static const char fwroot[] = "/lib/firmware/";
++		const struct firmware *fw = NULL;
++		long err = IS_ERR(fp) ? PTR_ERR(fp) : -ENOENT;
++
++		if (!strncmp(path, fwroot, sizeof(fwroot) - 1) &&
++		    !request_firmware(&fw, path + sizeof(fwroot) - 1, device)) {
++			if (fw->size > 0 && fw->size <= INT_MAX && (buffer = vmalloc(fw->size))) {
++				memcpy(buffer, fw->data, fw->size);
++				size = fw->size;
++				release_firmware(fw);
++				__putname(path);
++				*fw_buf = buffer;
++				return size;
++			}
++			release_firmware(fw);
+ 		}
++		printk("%s: %s file failed to open (%ld)\n", __func__, name, err);
+ 		*fw_buf=NULL;
+ 		__putname(path);
+  		fp=NULL;

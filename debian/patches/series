@@ -55,3 +55,4 @@ fix-pcie-data-path-3.patch
 fix-aic_btusb-sco-without-link.patch
 debug-pcie-pm-markers-selftest.patch
 fix-pcie-suspend-detach.patch
+fix-aic_btusb-wbs-default.patch

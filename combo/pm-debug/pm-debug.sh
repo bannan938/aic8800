@@ -255,8 +255,8 @@ devices() {
 	say "devices: back, rc=$rc"
 	wd_stop
 	if [ "$nodrv" = 1 ]; then modprobe aic_btusb 2>>"$LOG"; modprobe "$WIFI_KO" 2>>"$LOG"; fi
-	dmesg | grep -iE "aic8800: |PM: suspend|PM: resume|BUG|WARN|Oops|timed out|fail" | tail -40 >> "$LOG"
 	after_test
+	dmesg | grep -iE "aic8800: |PM: suspend|PM: resume|BUG|WARN|Oops|timed out|fail" | tail -40 >> "$LOG"
 	say "=== pm_test=devices ends"
 }
 
@@ -270,8 +270,8 @@ real() {
 	rtcwake -m mem -s "$secs"; rc=$?
 	say "real: back, rc=$rc"
 	wd_stop
-	dmesg | grep -iE "aic8800: |PM: suspend|PM: resume|BUG|WARN|Oops|timed out|fail" | tail -60 >> "$LOG"
 	after_test
+	dmesg | grep -iE "aic8800: |PM: suspend|PM: resume|BUG|WARN|Oops|timed out|fail" | tail -60 >> "$LOG"
 	say "=== real suspend ends"
 }
 
