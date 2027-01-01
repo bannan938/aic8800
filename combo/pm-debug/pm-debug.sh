@@ -246,6 +246,7 @@ devices() {
 		rmmod "$WIFI_MOD" 2>>"$LOG"; rmmod aic_btusb 2>>"$LOG"
 		say "devices: $(lsmod | grep -cE '^aic') aic module(s) still loaded"
 	fi
+	say "devices: suspend_detach=$(cat /sys/module/$WIFI_MOD/parameters/suspend_detach 2>/dev/null || echo n/a)"
 	wd_start
 	echo devices > /sys/power/pm_test
 	say "devices: suspending now"
@@ -254,7 +255,7 @@ devices() {
 	say "devices: back, rc=$rc"
 	wd_stop
 	if [ "$nodrv" = 1 ]; then modprobe aic_btusb 2>>"$LOG"; modprobe "$WIFI_KO" 2>>"$LOG"; fi
-	dmesg | grep -iE "aic|PM: |BUG|WARN|Oops|timed out|fail" | tail -40 >> "$LOG"
+	dmesg | grep -iE "aic8800: |PM: suspend|PM: resume|BUG|WARN|Oops|timed out|fail" | tail -40 >> "$LOG"
 	after_test
 	say "=== pm_test=devices ends"
 }
@@ -263,12 +264,13 @@ real() {
 	local secs="${1:-40}" rc
 	need_setup
 	say "=== real suspend begins ($secs s)"; card_show || true
+	say "real: suspend_detach=$(cat /sys/module/$WIFI_MOD/parameters/suspend_detach 2>/dev/null || echo n/a)"
 	wd_start
 	say "real: suspending now"
 	rtcwake -m mem -s "$secs"; rc=$?
 	say "real: back, rc=$rc"
 	wd_stop
-	dmesg | grep -iE "aic|PM: |BUG|WARN|Oops|timed out|fail" | tail -60 >> "$LOG"
+	dmesg | grep -iE "aic8800: |PM: suspend|PM: resume|BUG|WARN|Oops|timed out|fail" | tail -60 >> "$LOG"
 	after_test
 	say "=== real suspend ends"
 }
