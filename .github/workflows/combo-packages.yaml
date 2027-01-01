@@ -1,0 +1,121 @@
+# Builds the aic8800-pcie-combo DKMS packages (deb, rpm for Fedora and
+# openSUSE, generic tarball), installs each with the distribution's own
+# package manager in a container and checks that DKMS built the modules.
+# On a tag named release* the packages are attached to the GitHub release.
+name: "Combo DKMS packages"
+"on":
+  workflow_dispatch: {}
+  push:
+    tags:
+    - "release*"
+permissions:
+  contents: "read"
+jobs:
+  deb:
+    runs-on: "ubuntu-latest"
+    container: "debian:testing"
+    steps:
+    - run: "apt-get update && apt-get install -y --no-install-recommends ca-certificates patch dpkg-dev tar gzip"
+    - uses: "actions/checkout@v7"
+    - run: "packaging/build.sh deb out && packaging/build.sh generic out && ls -l out"
+    - uses: "actions/upload-artifact@v7"
+      with:
+        name: "deb-and-generic"
+        path: "out/*"
+  test-deb:
+    needs: "deb"
+    runs-on: "ubuntu-latest"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - image: "debian:testing"
+          headers: "linux-headers-amd64"
+        - image: "debian:stable"
+          headers: "linux-headers-amd64"
+        - image: "ubuntu:24.04"
+          headers: "linux-headers-generic"
+        - image: "ubuntu:rolling"
+          headers: "linux-headers-generic"
+    container: "${{ matrix.image }}"
+    steps:
+    - uses: "actions/checkout@v7"
+    - uses: "actions/download-artifact@v8"
+      with:
+        name: "deb-and-generic"
+        path: "out"
+    - run: |
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        apt-get install -y ${{ matrix.headers }}
+        apt-get install -y ./out/*.deb
+        packaging/ci-check.sh
+    - name: "Remove again"
+      run: "apt-get remove -y aic8800-pcie-combo-dkms && ! dkms status | grep -q aic8800"
+  rpm-fedora:
+    runs-on: "ubuntu-latest"
+    container: "fedora:latest"
+    steps:
+    - run: "dnf install -y rpm-build patch tar gzip findutils"
+    - uses: "actions/checkout@v7"
+    - run: "packaging/build.sh rpm out && ls -l out"
+    - run: |
+        dnf install -y kernel-core kernel-devel
+        dnf install -y ./out/*.rpm
+        packaging/ci-check.sh
+    - name: "Remove again"
+      run: "dnf remove -y aic8800-pcie-combo-dkms && ! dkms status | grep -q aic8800"
+    - uses: "actions/upload-artifact@v7"
+      with:
+        name: "rpm-fedora"
+        path: "out/*.rpm"
+  rpm-opensuse:
+    runs-on: "ubuntu-latest"
+    container: "opensuse/tumbleweed"
+    steps:
+    - run: "zypper -n install rpm-build patch tar gzip findutils"
+    - uses: "actions/checkout@v7"
+    - run: "AIC8800_PKG_RELEASE=1.suse packaging/build.sh rpm out && ls -l out"
+    - run: |
+        zypper -n install kernel-default-devel
+        zypper -n --no-gpg-checks install ./out/*.rpm
+        packaging/ci-check.sh
+    - name: "Remove again"
+      run: "zypper -n remove aic8800-pcie-combo-dkms && ! dkms status | grep -q aic8800"
+    - uses: "actions/upload-artifact@v7"
+      with:
+        name: "rpm-opensuse"
+        path: "out/*.rpm"
+  test-generic:
+    needs: "deb"
+    runs-on: "ubuntu-latest"
+    container: "archlinux:latest"
+    steps:
+    - run: "pacman -Syu --noconfirm dkms linux-headers base-devel tar gzip"
+    - uses: "actions/checkout@v7"
+    - uses: "actions/download-artifact@v8"
+      with:
+        name: "deb-and-generic"
+        path: "out"
+    - run: |
+        tar -xzf out/*.tar.gz
+        cd aic8800-pcie-combo-dkms-*/ && ./install.sh
+        cd .. && packaging/ci-check.sh
+        cd aic8800-pcie-combo-dkms-*/ && ./uninstall.sh && ! dkms status | grep -q aic8800
+  release:
+    if: "startsWith(github.ref, 'refs/tags/release')"
+    needs: ["test-deb", "rpm-fedora", "rpm-opensuse", "test-generic"]
+    runs-on: "ubuntu-latest"
+    permissions:
+      contents: "write"
+    steps:
+    - uses: "actions/download-artifact@v8"
+      with:
+        path: "dl"
+        merge-multiple: true
+    - env:
+        GH_TOKEN: "${{ github.token }}"
+      run: |
+        ls -l dl
+        cd dl && sha256sum * > SHA256SUMS
+        gh release upload "${{ github.ref_name }}" * --clobber -R "${{ github.repository }}"

@@ -1,0 +1,12 @@
+# AIC8800D80 PCIe combo card: keep the Bluetooth USB function awake.
+ACTION=="add|bind", SUBSYSTEM=="usb", ATTR{idVendor}=="a69c", ATTR{idProduct}=="8d85", TEST=="power/control", ATTR{power/control}="on"
+
+# The generic btusb driver matches the card's Bluetooth function as well, and
+# whichever of the two drivers was registered first gets it. With btusb the
+# controller comes up, but SCO audio (HFP) does not work. If btusb won, hand
+# the interface over to aic_btusb.
+ACTION=="bind", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", DRIVER=="btusb", ATTRS{idVendor}=="a69c", ATTRS{idProduct}=="8d85", ATTR{bInterfaceNumber}=="00", RUN+="/bin/sh -c '/sbin/modprobe aic_btusb; echo %k > /sys/bus/usb/drivers/btusb/unbind; echo %k > /sys/bus/usb/drivers/aic_btusb/bind'"
+
+# AIC8800 USB dongles first show up as a small USB disk holding the Windows
+# driver. Ejecting that disk makes them come back as the network device.
+ACTION=="add", KERNEL=="sd*", ATTRS{idVendor}=="a69c", ATTRS{idProduct}=="572[0-9a-f]", RUN+="/usr/bin/eject /dev/%k"

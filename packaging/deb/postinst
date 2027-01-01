@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+	/usr/share/aic8800-pcie-combo/pkg-helper.sh install @VER@ || true
+fi
+exit 0

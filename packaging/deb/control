@@ -1,0 +1,21 @@
+Package: aic8800-pcie-combo-dkms
+Version: @VER@-@REL@
+Architecture: all
+Maintainer: bannan938 <127300889+bannan938@users.noreply.github.com>
+Section: kernel
+Priority: optional
+Installed-Size: @SIZE@
+Depends: dkms (>= 2.1.0.0), kmod, udev
+Recommends: linux-headers-amd64 | linux-headers-generic | linux-headers, eject, iw
+Conflicts: aic8800-pcie-dkms, aic8800-usb-dkms, aic8800-firmware
+Replaces: aic8800-pcie-dkms, aic8800-usb-dkms, aic8800-firmware
+Provides: aic8800-firmware
+Homepage: https://github.com/bannan938/aic8800
+Description: Wi-Fi and Bluetooth for AIC8800 PCIe cards and USB dongles (DKMS)
+ Kernel modules for AIC8800D80 PCIe combo cards (Wi-Fi a69c:8d80 with its
+ Bluetooth function a69c:8d85) and AIC8800 USB dongles, built by DKMS for
+ every installed kernel, together with the firmware they load.
+ .
+ Based on the vendor driver as packaged by Radxa, with fixes for suspend,
+ regulatory domains, Bluetooth audio and a large number of defects found in
+ review.
