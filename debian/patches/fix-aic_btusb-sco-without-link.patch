@@ -1,0 +1,28 @@
+Description: aic_btusb: drop SCO data while no SCO link exists
+ Around set-up and teardown of an audio link the controller sends frames on
+ the isochronous endpoint for which the host has no connection. The core
+ logged every one of them ("SCO packet for unknown connection handle").
+ They are now dropped in the driver.
+ Build-tested only.
+Author: bannan938 <127300889+bannan938@users.noreply.github.com>
+Forwarded: no
+---
+--- a/src/USB/driver_fw/drivers/aic_btusb/aic_btusb.c
++++ b/src/USB/driver_fw/drivers/aic_btusb/aic_btusb.c
+@@ -3950,8 +3950,14 @@
+         }
+ 
+         if (bt_cb(skb)->expect == 0) {
+-            /* Complete frame */
+-            hci_recv_frame(data->hdev, skb);
++            /* Complete frame. The controller keeps sending on the
++             * isochronous endpoint for a moment around link set-up and
++             * teardown; without a SCO link the core can only log each of
++             * those frames as being for an unknown handle. */
++            if (hci_conn_num(data->hdev, SCO_LINK) || hci_conn_num(data->hdev, ESCO_LINK))
++                hci_recv_frame(data->hdev, skb);
++            else
++                kfree_skb(skb);
+             skb = NULL;
+         }
+     }
