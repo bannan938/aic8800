@@ -62,3 +62,4 @@ fix-aic_btusb-patch-table-bounds.patch
 fix-set-monitor-channel-backports.patch
 fix-pcie-review-round-7.patch
 fix-aic_btusb-loader-error-paths.patch
+fix-pcie-locking-lifetime-round-8.patch

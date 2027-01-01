@@ -1,0 +1,219 @@
+Description: PCIe: TX queue flush locking, command worker teardown, bus-down error
+ TX queues:
+ * rwnx_txq_deinit() flushed the queue after dropping tx_lock. A transmit
+   that had passed the TXQ_INACTIVE test just before could queue a frame and
+   have rwnx_hwq_process() flush the same list at the same time (double
+   unlink, double free). The flush now runs under the lock.
+ * rwnx_txq_queue_skb(): a frame that lands on a queue deinitialized in that
+   window is handed to rwnx_hwq_process() to be flushed even when the queue
+   is marked stopped; it used to stay queued and leak.
+ * rwnx_txq_drop_skb(): a frame put back for a retry can still be waiting
+   for the DMA completion of its first push. It is then left to the
+   completion loop in rwnx_task() instead of freed under it; the loop gives
+   up its slot and decides who releases under tx_lock.
+ * rwnx_txq_credit_update(): dropped retry frames were not taken off the
+   flow-control counters, and an emptied queue stayed in the hardware queue
+   list, where rwnx_hwq_process() hits a BUG_ON.
+ Command queue:
+ * rwnx_cfg80211_deinit() freed ipc_env and the wiphy before the command
+   worker was stopped; a command queued without a confirm buffer could still
+   be sent through the freed ipc_env. The command manager is now torn down
+   first, as the probe error path already did.
+ * rwnx_send_msg() returned 0 for requests without a confirm buffer when
+   the bus was down or suspending, although nothing was sent. It returns
+   -EPIPE, the error a crashed command queue already gives.
+ Tested on the card: TX flood during disconnect/connect and radio off/on,
+ unbind right after connect, during a scan and during a TX flood, suspend.
+Author: bannan938 <127300889+bannan938@users.noreply.github.com>
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_irqs.c	2027-01-01 17:51:20.901409414 +0100
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_irqs.c	2027-01-01 19:20:57.492311899 +0100
+@@ -353,6 +353,7 @@
+             while((sw_txhdr != NULL) && (ready == PCIE_TXDATA_COMP_PATTERN)) {
+                 struct rwnx_ipc_buf *txcfm_buf = &sw_txhdr->ipc_desc;
+                 struct sk_buff *skb_tmp = sw_txhdr->skb;
++                bool release;
+ 
+                 if(txdata_successive_cnt >= 10 ){
+                     if(rwnx_hw->pcidev->chip_id == PRODUCT_ID_AIC8800D80) {
+@@ -380,7 +381,15 @@
+                 //if(debug_print)
+                     //printk("1 txc %d, sw_txhdr=%p, skb=%p\n", txcfm_idx, sw_txhdr, sw_txhdr->skb);
+ 
+-                if(!sw_txhdr->need_cfm || sw_txhdr->cfmd) {
++                /* Give up the slot and decide who releases the frame in one
++                 * step: a frame waiting for its retry can be dropped from the
++                 * txq on another CPU, see rwnx_txq_drop_skb(). */
++                spin_lock(&rwnx_hw->tx_lock);
++                release = !sw_txhdr->need_cfm || sw_txhdr->cfmd;
++                rwnx_hw->ipc_env->txcfm[txcfm_idx] = NULL;
++                spin_unlock(&rwnx_hw->tx_lock);
++
++                if(release) {
+                     rwnx_ipc_buf_a2e_release(rwnx_hw, txcfm_buf);
+                     dma_unmap_single(rwnx_hw->dev, sw_txhdr->ipc_hostdesc.dma_addr, sw_txhdr->ipc_hostdesc.size, DMA_TO_DEVICE);
+ #ifdef CONFIG_CACHE_GUARD
+@@ -393,7 +402,6 @@
+                 }
+                 rwnx_hw->stats.last_tx = jiffies;
+ 
+-                rwnx_hw->ipc_env->txcfm[txcfm_idx] = NULL;
+                 txcfm_idx++;
+                 if (txcfm_idx == IPC_TXDMA_DESC_CNT)
+                     txcfm_idx = 0;
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c	2027-01-01 17:51:20.902656085 +0100
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c	2027-01-01 19:20:57.493262355 +0100
+@@ -2995,9 +2995,9 @@
+ 	switch (atomic_read(&rwnx_vif->drv_conn_state)) {
+ 	case RWNX_DRV_STATUS_CONNECTED:
+ #ifdef AICWF_PCIE_SUPPORT
+-		/* rwnx_send_msg() drops the request in these states and still
+-		 * returns 0. No disconnect indication would follow, so do not
+-		 * claim the request is under way. */
++		/* rwnx_send_msg() refuses the request in these states. No
++		 * disconnect indication would follow, so do not claim the
++		 * request is under way. */
+ 		if (rwnx_hw->pcidev->bus_if->state == BUS_DOWN_ST || rwnx_hw->pci_suspending)
+ 			return -ENETDOWN;
+ #endif
+@@ -6784,6 +6784,10 @@
+ 	tcp_ack_deinit(rwnx_hw);
+ #endif
+ #ifdef AICWF_PCIE_SUPPORT
++	/* The tasklet is gone, so a command still queued is never confirmed.
++	 * Its worker sends through rwnx_hw->ipc_env: stop it before that and
++	 * rwnx_hw are freed. (The call in remove() then does nothing.) */
++	rwnx_cmd_mgr_deinit(rwnx_hw->cmd_mgr);
+ 	/* frames the firmware never completed; needs sw_txhdr_cache */
+ 	rwnx_tx_flush_pending(rwnx_hw);
+ #endif
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_tx.c	2027-01-01 17:51:20.902897463 +0100
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_tx.c	2027-01-01 19:20:57.493689299 +0100
+@@ -372,8 +372,10 @@
+ 	if((rwnx_hw->pcidev->bus_if->state == BUS_DOWN_ST) || (rwnx_hw->pci_suspending && reqid != MM_SET_RESUME_RESTORE_CFM)) {
+ 		rwnx_msg_free(rwnx_hw, msg_params);
+ 		pcie_err("bus is down\n");
+-		/* a caller that expects a confirm must not go on to use it */
+-		return cfm ? -ENODEV : 0;
++		/* Nothing was sent, so no confirm or indication will follow.
++		 * Same error as from a crashed command queue: the callers that
++		 * have to get through a teardown already accept that one. */
++		return -EPIPE;
+ 	}
+ #endif
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.c	2027-01-01 17:51:20.903127202 +0100
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_tx.c	2027-01-01 19:20:57.494233428 +0100
+@@ -2380,9 +2380,15 @@
+             int before = txq->nb_retry;
+ 
+             rwnx_txq_drop_skb(txq, skb_peek(&txq->sk_list), rwnx_hw, true);
++            /* rwnx_txq_queue_skb() counted it when it was put back */
++            atomic_dec(&rwnx_hw->txdata_cnt);
++            atomic_dec(&rwnx_hw->txdata_cnt_push);
+             if (txq->nb_retry >= before)
+                 break;	/* did not make progress */
+         }
++        /* rwnx_hwq_process() does not accept an empty txq in its list */
++        if (skb_queue_empty(&txq->sk_list))
++            rwnx_txq_del_from_hw_list(txq);
+     }
+ 
+ 	spin_unlock(&rwnx_hw->tx_lock);
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_txq.c	2027-01-01 17:51:20.900855768 +0100
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_txq.c	2027-01-01 19:20:57.494839211 +0100
+@@ -164,6 +164,7 @@
+  * @rwnx_hw:      Driver main data
+  * @retry_packet: Is it a retry packet
+  *
++ * To be called with tx_lock hold
+  */
+ void rwnx_txq_drop_skb(struct rwnx_txq *txq, struct sk_buff *skb, struct rwnx_hw *rwnx_hw, bool retry_packet)
+ {
+@@ -179,6 +180,31 @@
+ #endif
+     //trace_txq_drop_skb(skb, txq, queued_time);
+ 
++    if (retry_packet) {
++        txq->nb_retry--;
++        if (txq->nb_retry == 0) {
++            WARN(skb != txq->last_retry_skb,
++                 "last dropped retry buffer is not the expected one");
++            txq->last_retry_skb = NULL;
++        }
++    }
++#ifdef CONFIG_RWNX_SOFTMAC
++    else
++        txq->hwq->len --; // hwq->len doesn't count skb to retry
++#endif
++
++#ifdef AICWF_PCIE_SUPPORT
++    /* A frame is put back for a retry when its confirm is handled, which can
++     * be before the DMA completion of the first push. txcfm[] then still
++     * points to sw_txhdr: let the completion in rwnx_task() release it.
++     * (idx is only set once a frame has been pushed.) */
++    if (retry_packet && sw_txhdr->idx < IPC_TXDMA_DESC_CNT &&
++        (struct rwnx_sw_txhdr *)rwnx_hw->ipc_env->txcfm[sw_txhdr->idx] == sw_txhdr) {
++        sw_txhdr->cfmd = 1;
++        return;
++    }
++#endif
++
+ #ifdef CONFIG_RWNX_AMSDUS_TX
+     if (sw_txhdr->desc.api.host.packet_cnt > 1) {
+         struct rwnx_amsdu_txhdr *amsdu_txhdr;
+@@ -202,17 +228,7 @@
+ #else
+ 	kfree(sw_txhdr);
+ #endif
+-    if (retry_packet) {
+-        txq->nb_retry--;
+-        if (txq->nb_retry == 0) {
+-            WARN(skb != txq->last_retry_skb,
+-                 "last dropped retry buffer is not the expected one");
+-            txq->last_retry_skb = NULL;
+-        }
+-    }
+ #ifdef CONFIG_RWNX_SOFTMAC
+-    else
+-        txq->hwq->len --; // hwq->len doesn't count skb to retry
+     ieee80211_free_txskb(rwnx_hw->hw, skb);
+ #else
+     dev_kfree_skb_any(skb);
+@@ -226,6 +242,8 @@
+  *
+  * @rwnx_hw: main driver data
+  * @txq: txq to flush
++ *
++ * To be called with tx_lock hold
+  */
+ void rwnx_txq_flush(struct rwnx_hw *rwnx_hw, struct rwnx_txq *txq)
+ {
+@@ -273,9 +291,11 @@
+ 	spin_lock_bh(&rwnx_hw->tx_lock);
+ 	rwnx_txq_del_from_hw_list(txq);
+ 	txq->idx = TXQ_INACTIVE;
+-	spin_unlock_bh(&rwnx_hw->tx_lock);
+-
++	/* An xmit that saw the txq active before we took the lock still queues
++	 * its frame afterwards, and rwnx_hwq_process() then flushes this same
++	 * txq under tx_lock: both must not walk sk_list at once. */
+ 	rwnx_txq_flush(rwnx_hw, txq);
++	spin_unlock_bh(&rwnx_hw->tx_lock);
+ }
+ 
+ /**
+@@ -973,8 +993,11 @@
+ 	 }
+ #endif /* CONFIG_RWNX_FULLMAC */
+ 
+-	/* add it in the hwq list if not stopped and not yet present */
+-	if (!rwnx_txq_is_stopped(txq)) {
++	/* add it in the hwq list if not stopped and not yet present.
++	 * The xmit paths test for TXQ_INACTIVE before they take tx_lock: if the
++	 * txq was deinitialized since, nothing would ever start it again, so
++	 * let rwnx_hwq_process() flush it even if it is marked stopped. */
++	if (!rwnx_txq_is_stopped(txq) || txq->idx == TXQ_INACTIVE) {
+ 		rwnx_txq_add_to_hw_list(txq);
+ 		return 1;
+ 	}
