@@ -3,8 +3,9 @@
 # PCIe cards, and the Wi-Fi + Bluetooth drivers for AIC8800 USB dongles. If Wi-Fi was connected before and does not come back with
 # the new driver, the previous driver is put back.
 #
-# Usage: sudo ./install.sh [--no-reload]
+# Usage: sudo ./install.sh [--no-reload] [--country XX]
 #   --no-reload   install only; the new modules are used after a reboot
+#   --country XX  regulatory country (two letters, e.g. NO); kept by later installs
 set -u
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -20,7 +21,16 @@ LOG=/var/log/$PKG-install.log
 FWROOT=/lib/firmware/aic8800_fw
 OLD_USB_PKG=aic8800-usb-dkms
 RELOAD=1
-[ "${1:-}" = "--no-reload" ] && RELOAD=0
+COUNTRY=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--no-reload) RELOAD=0 ;;
+		--country) COUNTRY="$(printf '%s' "${2:-}" | tr a-z A-Z)"; [ $# -gt 1 ] && shift ;;
+		--country=*) COUNTRY="$(printf '%s' "${1#--country=}" | tr a-z A-Z)" ;;
+	esac
+	shift
+done
+case "$COUNTRY" in ''|[A-Z][A-Z]) ;; *) echo "install.sh: --country takes a two-letter code (NO, DE, US, ...)" >&2; exit 1 ;; esac
 
 [ "$(id -u)" = 0 ] || { echo "Run as root (sudo)."; exit 1; }
 for t in dkms patch make; do
@@ -151,10 +161,22 @@ for kdir in /lib/modules/*/build; do
 done
 
 # 5. Configuration.
+# The regulatory country set by an earlier install stays unless a new one is given.
+[ -n "$COUNTRY" ] || COUNTRY="$(sed -n 's/^options cfg80211 ieee80211_regdom=\([A-Z][A-Z]\)$/\1/p' /etc/modprobe.d/$PKG.conf 2>/dev/null | head -1)"
 cat > /etc/modprobe.d/$PKG.conf <<'EOC'
 # Let aic_btusb claim a69c:8d85 before the generic btusb driver does.
 softdep btusb pre: aic_btusb
 EOC
+if [ -n "$COUNTRY" ]; then
+	cat >> /etc/modprobe.d/$PKG.conf <<EOC
+# Regulatory domain (install.sh --country). The Wi-Fi driver follows it.
+options cfg80211 ieee80211_regdom=$COUNTRY
+EOC
+	command -v iw >/dev/null && iw reg set "$COUNTRY" 2>/dev/null || true
+	echo "Regulatory country: $COUNTRY"
+else
+	echo "No regulatory country set: the card uses the world domain (passive scan on 5 GHz) until one is known. Set one with: install.sh --country XX"
+fi
 cat > /etc/udev/rules.d/70-$PKG.rules <<'EOC'
 # AIC8800D80 PCIe combo card: keep the Bluetooth USB function awake.
 ACTION=="add|bind", SUBSYSTEM=="usb", ATTR{idVendor}=="a69c", ATTR{idProduct}=="8d85", TEST=="power/control", ATTR{power/control}="on"

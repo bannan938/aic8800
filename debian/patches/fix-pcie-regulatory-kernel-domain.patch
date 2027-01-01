@@ -1,0 +1,97 @@
+Description: PCIe: follow the kernel's regulatory domain by default
+ The driver registered a self-managed wiphy with its own permissive table
+ (all 2.4 and 5 GHz channels, no passive-scan or radar flags), so "iw reg
+ set", the country of the access point and the system's regulatory database
+ had no effect on the card.
+ .
+ custregd now defaults to 0: the wiphy takes its channel flags and power
+ limits from cfg80211, and the firmware is told which channels are passive
+ (NO_IR) or need radar detection, in the channel configuration, in scans and
+ in the connect request. A scan without SSIDs is sent as a passive scan. The
+ regulatory notifier only forwards the new channel table to the firmware; the
+ regulatory_hint() the vendor code issued from inside the notifier is gone.
+ custregd=1 restores the old behaviour.
+ .
+ Tested on the AIC8800D80 PCIe card: world domain (00) and NO, connection on
+ a DFS channel (5300 MHz), scan, 300 Mbit/s download, reconnect.
+Author: bannan938 <127300889+bannan938@users.noreply.github.com>
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -5893,24 +5893,21 @@
+ 
+ 	AICWFDBG(LOGINFO, "%s\n", __func__);
+ 
++	(void)delta_min; (void)now;
+ 	if (!rwnx_hw->mod_params->custregd) {
+-	AICWFDBG(LOGINFO, "regulatory domain set to %c%c, initiator: %d\n", alpha2[0], alpha2[1], initiator);
+-
+-	if (rwnx_hw->last_alpha2[0]) {
+-		s64 delta = ktime_ms_delta(now, rwnx_hw->last_time);
+-		if (delta < 0 || delta > INT_MAX)
+-		delta = delta_min + 1;
+-		if (delta < delta_min) {
+-			AICWFDBG(LOGDEBUG, "suspicious rapid reg change: %s -> %s\n", rwnx_hw->last_alpha2, request->alpha2);
+-			return;
+-		}
+-	}
+-	regulatory_hint(wiphy, alpha2);
+-	memcpy(rwnx_hw->last_alpha2, request->alpha2, 2);
+-	rwnx_hw->last_time = now;
+-
+-	if (testmode == 0)
+-		rwnx_send_me_chan_config_req(rwnx_hw, &request->alpha2[0]);
++		/*
++		 * The kernel's regulatory domain changed (user, country IE of
++		 * the AP, ...) and the channel flags and power limits of the
++		 * wiphy have been updated already. All that is left to do is to
++		 * hand the new channel table to the firmware, below. The vendor
++		 * code answered every change with a regulatory_hint() of its
++		 * own, which turned each of them into a driver hint and made
++		 * the first country stick.
++		 */
++		pr_info("aic8800: regulatory domain %c%c (initiator %d)\n",
++			alpha2[0] ? alpha2[0] : '?', alpha2[1] ? alpha2[1] : '?', initiator);
++		memcpy(rwnx_hw->last_alpha2, request->alpha2, 2);
++		rwnx_hw->last_time = now;
+ 	}
+ 
+ 
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_tx.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_msg_tx.c
+@@ -3004,6 +3004,11 @@
+ #ifdef CONFIG_RADAR_OR_IR_DETECT
+ 	if (req->ssid_cnt == 0)
+ 		chan_flags |= CHAN_NO_IR;
++#else
++	/* a scan without SSIDs is a passive scan; honoured when the driver
++	 * follows the kernel's regulatory domain */
++	if (!rwnx_mod_params.custregd && req->ssid_cnt == 0)
++		chan_flags |= CHAN_NO_IR;
+ #endif
+ 	for (i = 0; i < req->ssid_cnt; i++) {
+ 		int j;
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_mod_params.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_mod_params.c
+@@ -55,8 +55,9 @@
+ 	COMMON_PARAM(mutx, true, true)
+ 	COMMON_PARAM(mutx_on, true, true)
+ 	COMMON_PARAM(use_80, true, true)
+-/* false: use crda(iw reg set CN); true: drive self-management(wifi_test wlan0 country_set CN) */
+-	COMMON_PARAM(custregd, true, true)
++/* false: follow the kernel's regulatory domain (iw reg set, country IE, cfg80211.ieee80211_regdom);
++ * true: self-managed with the driver's own permissive table (wifi_test wlan0 country_set CN) */
++	COMMON_PARAM(custregd, false, false)
+ 	COMMON_PARAM(custchan, false, false)
+ 	COMMON_PARAM(roc_dur_max, 500, 500)
+ 	COMMON_PARAM(listen_itv, 0, 0)
+@@ -175,7 +176,7 @@
+ 
+ module_param_named(custregd, rwnx_mod_params.custregd, bool, S_IRUGO);
+ MODULE_PARM_DESC(custregd,
+-				 "1: use the driver's built-in permissive regulatory rules (default). 0: follow the kernel's regulatory domain (untested)");
++				 "0: follow the kernel's regulatory domain (default). 1: use the driver's built-in permissive rules, which ignore it");
+ 
+ module_param_named(custchan, rwnx_mod_params.custchan, bool, S_IRUGO);
+ MODULE_PARM_DESC(custchan,

@@ -56,3 +56,4 @@ fix-aic_btusb-sco-without-link.patch
 debug-pcie-pm-markers-selftest.patch
 fix-pcie-suspend-detach.patch
 fix-aic_btusb-wbs-default.patch
+fix-pcie-regulatory-kernel-domain.patch
