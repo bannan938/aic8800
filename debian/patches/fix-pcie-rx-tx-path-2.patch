@@ -22,6 +22,11 @@ Description: pcie: RX reorder rework, TX confirm fixes, DMA32 RX buffers, option
    mappings and their share of the flow-control counter.
  - RX buffers come from ZONE_DMA32: the device takes 32-bit DMA addresses,
    and without an IOMMU buffers above 4 GiB were bounced through swiotlb.
+ - The RX ring position is kept in globals that outlive a probe; they are
+   reset when the firmware is (re)started. Binding the device a second
+   time without reloading the module left the host reading at a stale
+   index: the 4-way handshake failed several times before a connection
+   came up.
  - rx_gro module parameter: deliver through gro_cells. Off by default, it
    showed no gain in testing.
  - Scan watchdog state and the per-frame interface pointer for the reorder
@@ -741,7 +746,34 @@ Forwarded: no
  
 --- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_irqs.c
 +++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_irqs.c
-@@ -131,12 +131,21 @@
+@@ -27,6 +27,26 @@
+ int offset=0;
+ struct sk_buff *skb_new;
+ 
++/*
++ * The RX state above is global and survives as long as the module is
++ * loaded, but the device starts again at buffer 0 every time its firmware
++ * is started. Without this, binding the device a second time (sysfs
++ * unbind/bind, or a failed and repeated probe) leaves the host reading RX
++ * buffers at a stale index: commands work, data frames are lost, and the
++ * 4-way handshake times out until the two happen to line up.
++ */
++void rwnx_rx_state_reset(void)
++{
++    data_cnt = 0;
++    mpdu_cnt = 0;
++    mpdu_len = 0;
++    offset = 0;
++    if (skb_new) {
++        dev_kfree_skb_any(skb_new);
++        skb_new = NULL;
++    }
++}
++
+ /**
+  * rwnx_irq_hdlr - IRQ handler
+  *
+@@ -131,12 +151,21 @@
                          uint16_t idx = txhdr->sw_hdr->idx;
  
                          AICWFDBG(LOGDEBUG, "cfm idx=%d\n", idx);

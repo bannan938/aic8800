@@ -255,6 +255,15 @@ Forwarded: no
  	pci_unregister_driver(&aicwf_pci_driver);
  }
  
+@@ -1125,7 +1127,7 @@
+ 
+ 	while (1) {
+ 		if (kthread_should_stop()) {
+-			AICWFDBG(LOGERROR, "pcie busrx thread stop\n");
++			AICWFDBG(LOGINFO, "pcie busrx thread stop\n");
+ 			break;
+ 		}
+ 		if (!wait_for_completion_interruptible(&bus_if->busrx_trgg)) {
 @@ -1170,7 +1172,7 @@
  
  static int aicwf_pcie_bus_txdata(struct device *dev, struct sk_buff *skb)
@@ -352,6 +361,15 @@ Forwarded: no
  
  		if (size > 1024) {
  			for (i = 0; i < (size - 1024); i += 1024) {
+@@ -1144,7 +1145,7 @@
+ 			power += userconfig_info.txpwr_loss.loss_value_2g4;
+ 	}
+ 
+-	printk("%s:txpwr_max:%d \r\n",__func__,power);
++	AICWFDBG(LOGINFO, "%s:txpwr_max:%d \r\n",__func__,power);
+ 	return power;
+ }
+ 
 @@ -3220,9 +3221,9 @@
  	size = aic_load_firmware((u32 **)&rawdata, aic_fw_path, filename, dev);
  
