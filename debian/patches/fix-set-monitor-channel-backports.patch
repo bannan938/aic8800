@@ -1,0 +1,120 @@
+Description: set_monitor_channel: choose the signature by type, not by kernel version
+ cfg80211's set_monitor_channel operation got a net_device argument in 6.13.
+ Stable and distribution kernels carry that change back (6.12.101, and
+ Ubuntu's 6.8), so the version test picked the wrong signature there and the
+ build failed on Ubuntu 24.04. Both drivers now provide both signatures and
+ pick the ops table entry with __builtin_types_compatible_p().
+Author: bannan938 <127300889+bannan938@users.noreply.github.com>
+Forwarded: no
+---
+--- a/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/PCIE/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -3953,9 +3953,6 @@
+  * configured at firmware level.
+  */
+ static int rwnx_cfg80211_set_monitor_channel(struct wiphy *wiphy,
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION (6, 13, 0)) || (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 101))
+-											 struct net_device *dev,
+-#endif
+ 											 struct cfg80211_chan_def *chandef)
+ {
+ 	struct rwnx_hw *rwnx_hw = wiphy_priv(wiphy);
+@@ -4010,13 +4007,28 @@
+ 
+ int rwnx_cfg80211_set_monitor_channel_(struct wiphy *wiphy,
+                                              struct cfg80211_chan_def *chandef){
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION (6, 13, 0)) || (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 101))
+-    return rwnx_cfg80211_set_monitor_channel(wiphy, NULL, chandef);
+-#else
+     return rwnx_cfg80211_set_monitor_channel(wiphy, chandef);
+-#endif
+ }
+ 
++/*
++ * The cfg80211 operation got a net_device argument in 6.13, and stable and
++ * distribution kernels carry that change back to older versions (Ubuntu's
++ * 6.8 has it). A version test cannot know that, so the entry in the ops
++ * table is chosen by the type the running kernel's headers declare.
++ */
++static int __maybe_unused rwnx_cfg80211_set_monitor_channel_dev(struct wiphy *wiphy,
++											 struct net_device *dev,
++											 struct cfg80211_chan_def *chandef)
++{
++	return rwnx_cfg80211_set_monitor_channel(wiphy, chandef);
++}
++
++#define RWNX_SET_MONITOR_CHANNEL_OP \
++	__builtin_choose_expr(__builtin_types_compatible_p( \
++			typeof(((struct cfg80211_ops *)0)->set_monitor_channel), \
++			int (*)(struct wiphy *, struct net_device *, struct cfg80211_chan_def *)), \
++		rwnx_cfg80211_set_monitor_channel_dev, rwnx_cfg80211_set_monitor_channel)
++
+ /**
+  * @probe_client: probe an associated client, must return a cookie that it
+  *	later passes to cfg80211_probe_status().
+@@ -4496,11 +4508,7 @@
+ 
+ 	if (rwnx_vif->vif_index == rwnx_hw->monitor_vif) {
+ 		//retrieve channel from firmware
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION (6, 13, 0)) || (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 101))
+-		rwnx_cfg80211_set_monitor_channel(wiphy, NULL, NULL);
+-#else
+ 		rwnx_cfg80211_set_monitor_channel(wiphy, NULL);
+-#endif
+ 	}
+ 
+ 	//Check if channel context is valid
+@@ -5845,7 +5853,7 @@
+ 	.start_ap = rwnx_cfg80211_start_ap,
+ 	.change_beacon = rwnx_cfg80211_change_beacon,
+ 	.stop_ap = rwnx_cfg80211_stop_ap,
+-	.set_monitor_channel = rwnx_cfg80211_set_monitor_channel,
++	.set_monitor_channel = RWNX_SET_MONITOR_CHANNEL_OP,
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+ 	.probe_peer = rwnx_cfg80211_probe_client,
+ #else
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -4534,6 +4534,33 @@
+ }
+ #endif
+ 
++/*
++ * Distribution kernels carry the net_device argument back to versions the
++ * test above does not know (Ubuntu's 6.8 has it). The entry in the ops table
++ * is therefore chosen by the type the kernel headers declare: the function
++ * above if it fits, otherwise this one with the other signature.
++ */
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)) || \
++    (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 101))
++static int __maybe_unused rwnx_cfg80211_set_monitor_channel_alt(struct wiphy *wiphy,
++                                             struct cfg80211_chan_def *chandef)
++{
++    return rwnx_cfg80211_set_monitor_channel(wiphy, NULL, chandef);
++}
++#else
++static int __maybe_unused rwnx_cfg80211_set_monitor_channel_alt(struct wiphy *wiphy,
++                                             struct net_device *dev,
++                                             struct cfg80211_chan_def *chandef)
++{
++    return rwnx_cfg80211_set_monitor_channel(wiphy, chandef);
++}
++#endif
++#define RWNX_SET_MONITOR_CHANNEL_OP \
++    __builtin_choose_expr(__builtin_types_compatible_p( \
++            typeof(((struct cfg80211_ops *)0)->set_monitor_channel), \
++            typeof(&rwnx_cfg80211_set_monitor_channel)), \
++        rwnx_cfg80211_set_monitor_channel, rwnx_cfg80211_set_monitor_channel_alt)
++
+ 
+ /**
+  * @probe_client: probe an associated client, must return a cookie that it
+@@ -6638,7 +6665,7 @@
+     .start_ap = rwnx_cfg80211_start_ap,
+     .change_beacon = rwnx_cfg80211_change_beacon,
+     .stop_ap = rwnx_cfg80211_stop_ap,
+-    .set_monitor_channel = rwnx_cfg80211_set_monitor_channel,
++    .set_monitor_channel = RWNX_SET_MONITOR_CHANNEL_OP,
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+     .probe_peer = rwnx_cfg80211_probe_client,
+ #else

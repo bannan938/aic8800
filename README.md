@@ -63,7 +63,34 @@ for that is in the vendor driver but compiled out. With it enabled the
 device re-enumerates as `a69c:8d85`, a normal HCI-over-USB controller, and
 `aic_btusb` (which only needed the new ID) drives it.
 
-## Install (PCIe combo card or USB dongle)
+## Install from a release package
+
+The [releases](../../releases) carry DKMS packages: the driver sources,
+firmware and configuration. The modules are compiled on your machine for
+every installed kernel, and again automatically when a kernel is updated.
+
+```sh
+# Debian, Ubuntu
+sudo apt install linux-headers-$(uname -r) ./aic8800-pcie-combo-dkms_5.0.1-1_all.deb
+# Fedora
+sudo dnf install kernel-devel ./aic8800-pcie-combo-dkms-5.0.1-1.fc*.noarch.rpm
+# openSUSE
+sudo zypper install kernel-default-devel ./aic8800-pcie-combo-dkms-5.0.1-1.suse.noarch.rpm
+# anything else with dkms, make, a C compiler and kernel headers
+tar xf aic8800-pcie-combo-dkms-5.0.1.tar.gz && sudo aic8800-pcie-combo-dkms-5.0.1/install.sh
+```
+
+Then reboot (or, on a first installation, the driver is loaded right away).
+To set the regulatory country, put `options cfg80211 ieee80211_regdom=XX`
+(two-letter code) into a file in `/etc/modprobe.d/`. The helper scripts
+(`diag.sh`, `reload.sh`, `pm-debug/`) are in `/usr/share/aic8800-pcie-combo/`.
+The Debian package replaces Radxa's `aic8800-pcie-dkms`, `aic8800-usb-dkms`
+and `aic8800-firmware`.
+
+Development happens on the `development` branch, see
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Install from the repository (PCIe combo card or USB dongle)
 
 Requirements: kernel headers for the running kernel, `dkms`, `make`, a C
 compiler and `patch`. On Debian/Ubuntu:
